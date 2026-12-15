@@ -39,6 +39,17 @@ void input_enter_mode(device_mode_t m);            /* MENU's entry + settings fl
 bool input_apply_coupling(uint8_t ch, coupling_t c); /* relay with readback; false = unchanged */
 void input_set_persist(bool on);                   /* with the FFT/persistence pool rule */
 void input_settings_tick(void);                    /* the per-button persistence tail */
+
+/* Auto power-off (util/auto_off.h), input task only.
+ * input_auto_off_activity(): call for everything taken off the input queue
+ * (keys, injected keys, remote writes). Restarts the idle timer; returns true
+ * if a countdown was on screen and this cancelled it, in which case a key
+ * should be swallowed rather than acted on.
+ * input_auto_off_service(): call every pass of the input loop. Shows the
+ * countdown for the last 30 s and powers off at the end. Paused while USB is
+ * enumerated by a host. */
+bool input_auto_off_activity(QueueHandle_t display_queue);
+void input_auto_off_service(QueueHandle_t display_queue);
 #ifdef FEATURE_FFT
 void input_set_scope_view(scope_view_t v);         /* with the FFT pool lifecycle */
 #endif

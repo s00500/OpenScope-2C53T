@@ -435,7 +435,7 @@ how the 13 and 26 mV/div steps were calibrated (EXP-92). The remote key
 ```
 > Oscilloscope Settings    [sub-menu]
   Sound and Light
-  Auto Shutdown
+  Auto Shutdown            [Off / 5 / 10 / 15 / 30 / 60 min]
   Display Mode             [cycles theme]
   Math / Persist           [sub-menu]
   Component Tester         [sub-menu]
@@ -454,8 +454,23 @@ how the 13 and 26 mV/div steps were calibrated (EXP-92). The remote key
 | **UP** | Move selection up |
 | **DOWN** | Move selection down |
 | **OK** | Enter sub-menu or toggle selected option |
-| **LEFT / RIGHT** | Change the value (Oscilloscope sub-menu, Display Mode, Startup on Boot) |
+| **LEFT / RIGHT** | Change the value (Oscilloscope sub-menu, Auto Shutdown, Display Mode, Startup on Boot) |
 | **MENU** | Back to top-level (from sub-menu) or cycle to Oscilloscope mode |
+
+### Auto Shutdown (OK/LEFT/RIGHT to cycle)
+
+```
+Off -> 5 min -> 10 min -> 15 min -> 30 min -> 60 min -> Off
+```
+
+Default `30 min` (added 2026-12-15). After that long without a key press the
+unit counts down from 30 in a box (`Auto power-off`, `Press any key to stay
+on`) and then powers off the same way as a POWER hold: `Goodbye!`, settings
+saved, on USB the charge screen. A key pressed during the countdown only
+cancels it; it does not also do its usual job. A remote write counts as
+activity too. While USB is connected to a computer (enumerated) the timer is
+paused, so a bench or remote-control session never times out; unplugging
+starts a fresh interval. A USB charger alone does not pause it.
 
 ### Display Mode (OK to cycle)
 
@@ -614,7 +629,7 @@ off automatically at that point (yet), so power it off and charge it.
     level and trigger point; Position = vertical position and trigger
     point; Mask = tolerances; Cursors = move / next cursor. Other scope
     views keep their own arrow meanings.
-**  Oscilloscope settings, theme (Display Mode) and Startup on Boot.
+**  Oscilloscope settings, Auto Shutdown, theme (Display Mode) and Startup on Boot.
 *** There is no on-device screenshot store yet: SAVE says so rather than
     pretend (until 2026-10-03 it said "SAVED #n" and wrote nothing).
     Screenshots work over USB: scripts/screenshot.py.

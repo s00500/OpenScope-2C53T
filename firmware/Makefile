@@ -100,6 +100,7 @@ C_SOURCES += src/util/cal_backup_core.c
 C_SOURCES += src/util/cal_backup.c
 C_SOURCES += src/util/cal_reference.c
 C_SOURCES += src/util/settings_store.c
+C_SOURCES += src/util/auto_off.c
 C_SOURCES += src/util/screenshot.c
 C_SOURCES += src/decode/decode_uart.c
 C_SOURCES += src/decode/decode_i2c.c
@@ -649,7 +650,8 @@ test-scope-freq: $(BUILD_DIR)/test_scope_freq
 #                                      FAIL to persist (spec settings-persistence S3)
 # (A third, known-defects build held the #57/#58 power-cut tests until those
 # were fixed; they run in test_config_persist now.)
-CONFIG_PERSIST_SRCS = src/util/config.c src/util/settings_store.c src/drivers/flash_regions.c \
+CONFIG_PERSIST_SRCS = src/util/config.c src/util/settings_store.c src/util/auto_off.c \
+                      src/drivers/flash_regions.c \
                       src/ui/theme.c src/ui/scope_state.c src/ui/scope_cal.c src/ui/scope_timebase.c
 CONFIG_PERSIST_DEPS = tests/test_config_persist.c $(CONFIG_PERSIST_SRCS) \
                       src/util/config.h src/util/settings_store.h src/drivers/flash_regions.h
@@ -733,6 +735,15 @@ $(BUILD_DIR)/test_power_boot: tests/test_power_boot.c src/drivers/power.c src/dr
 # list below.
 .PHONY: test-power-boot
 test-power-boot: $(BUILD_DIR)/test_power_boot
+	$<
+
+# Auto power-off timer (util/auto_off.c): interval, 30 s warning, kick,
+# Off, the USB pause, tick wrap and the option list. See tests/test_auto_off.c.
+$(BUILD_DIR)/test_auto_off: tests/test_auto_off.c src/util/auto_off.c src/util/auto_off.h | $(BUILD_DIR)
+	$(HOST_CC) -std=c11 -Wall -Wextra -Werror -Isrc/util $< src/util/auto_off.c -o $@
+
+.PHONY: test-auto-off
+test-auto-off: $(BUILD_DIR)/test_auto_off
 	$<
 
 # FFT on the live acquisition record (spec fft-live, S1/S3 host half):

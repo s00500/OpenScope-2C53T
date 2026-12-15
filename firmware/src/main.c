@@ -1073,13 +1073,19 @@ static void vInputTask(void *pvParameters)
 
         /* Block until TMR3 ISR confirms a debounced button press */
         if (xQueueReceive(xInputQueue, &pressed, pdMS_TO_TICKS(100)) == pdTRUE) {
+            /* Anything on this queue is activity for the auto power-off. A
+             * key that cancels its countdown does only that. */
+            const bool cancelled_auto_off = input_auto_off_activity(xDisplayQueue);
             /* A remote write (remote_ops.c) rides the same queue so it runs
              * here, serialised with the presses, never beside them. */
             if ((uint32_t)pressed == BTN_REMOTE_OP)
                 remote_ops_service(xDisplayQueue);
-            else
+            else if (!cancelled_auto_off)
                 input_handle_button(pressed, xDisplayQueue);
         }
+
+        /* Auto power-off: countdown for the last 30 s, then off. */
+        input_auto_off_service(xDisplayQueue);
 
         /* One autoset step when a fresh capture is in (never blocks). */
         scope_autoset_service(xDisplayQueue);
