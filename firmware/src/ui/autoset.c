@@ -109,7 +109,9 @@ uint8_t autoset_pick_timebase(float hz)
             continue;
         const float cyc = hz * AUTOSET_SCREEN_SAMPLES / fs;
         const float d = ratio_log_dist(cyc, AUTOSET_SCREEN_CYCLES);
-        if (best == 0xFFu || d < best_d) {
+        /* <= : on a tie the later code wins. Since EXP-74 codes 0x00-0x04
+         * all read 125 MS/s; 0x04 is the one its in-band tones measured. */
+        if (best == 0xFFu || d <= best_d) {
             best = c;
             best_d = d;
         }

@@ -129,8 +129,10 @@ static void test_timebase(void)
     CHECK(autoset_pick_timebase(20000.0f) == 0x09, "20 kHz: 0x%02X", autoset_pick_timebase(20000.0f));
     /* 50 Hz wants 5.3 kS/s: 0x11 (5 k, 3.2 cycles). */
     CHECK(autoset_pick_timebase(50.0f) == 0x11, "50 Hz: 0x%02X", autoset_pick_timebase(50.0f));
-    /* Beyond the ladder: the end of it, never an unmeasured code. */
-    CHECK(autoset_pick_timebase(10e6f) == 0x08, "10 MHz: 0x%02X", autoset_pick_timebase(10e6f));
+    /* Beyond the ladder: the end of it. Since EXP-74 (every code measured)
+     * that is 125 MS/s, which 0x00-0x04 share; the tie goes to 0x04, the
+     * code EXP-74 measured with in-band tones. */
+    CHECK(autoset_pick_timebase(10e6f) == 0x04, "10 MHz: 0x%02X", autoset_pick_timebase(10e6f));
     CHECK(autoset_pick_timebase(0.5f) == 0x14, "0.5 Hz: 0x%02X", autoset_pick_timebase(0.5f));
     CHECK(autoset_pick_timebase(0.0f) == 0xFF, "no frequency must keep the timebase");
 }

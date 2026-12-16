@@ -341,6 +341,10 @@ static void draw_slot_text(uint16_t x, uint16_t y, const char *text, uint16_t co
 
 /* Shown wherever the instrument cannot measure the quantity today. */
 #define MEAS_NA  "--"
+/* Shown, in the warning colour, instead of an amplitude taken from a record
+ * that touches an ADC rail (scope_measure_t.clipped): the number would be
+ * the rail's, not the signal's. */
+#define MEAS_CLIP "clip"
 
 /*
  * Measure one channel's live capture record.
@@ -410,12 +414,20 @@ static void fmt_hz(char *b, size_t n, float hz)
 }
 
 /*
- * A duration in seconds, ranged us/ms/s. Integer math, as above.
+ * A duration in seconds, ranged ns/us/ms/s. Integer math, as above.
  */
 static void fmt_seconds(char *b, size_t n, float s)
 {
     if (s < 0.0f) s = 0.0f;
-    if (s < 1e-3f) {
+    if (s < 1e-6f) {
+        snprintf(b, n, "%uns", (unsigned)(s * 1e9f + 0.5f));
+    } else if (s < 1e-5f) {
+        const unsigned c = (unsigned)(s * 1e8f + 0.5f);
+        snprintf(b, n, "%u.%02uus", c / 100u, c % 100u);
+    } else if (s < 1e-4f) {
+        const unsigned d = (unsigned)(s * 1e7f + 0.5f);
+        snprintf(b, n, "%u.%uus", d / 10u, d % 10u);
+    } else if (s < 1e-3f) {
         snprintf(b, n, "%uus", (unsigned)(s * 1e6f + 0.5f));
     } else if (s < 1.0f) {
         const unsigned hundredths_ms = (unsigned)(s * 1e5f + 0.5f);
@@ -574,11 +586,13 @@ void scope_ui_mask_slot_refresh(void)
  * instrument can actually defend (see scope_measure.h):
  *
  *   Vpp / Vrms   VOLTS wherever scope_cal.c has a bench-measured
- *                volts-per-count for that CHANNEL on that range: ranges 4-9,
- *                with 5/6/7 cross-validated three ways and 4/8/9 provisional.
- *                Ranges 0-3 rail on both channels and have no gain at all, so
- *                they still show honest ADC COUNTS ("Ncnt") rather than a
- *                plausible-but-invented voltage.
+ *                volts-per-count for that CHANNEL on that range (since
+ *                2026-11-27 every range, docs/calibration/scope_gain.md);
+ *                honest ADC COUNTS ("Ncnt") where it has none. A record with
+ *                a sample on an ADC rail shows "clip" instead, on any range:
+ *                its extremes are the rail's, and on range 0 (about 100 mV
+ *                over the whole ADC) a railed trace would otherwise print a
+ *                confident Vpp.
  *   Duty         a pure ratio; invariant under any affine counts->volts
  *                mapping, so it is already correct and stays correct once
  *                calibration lands. Asserted in tests/test_scope_measure.c.
@@ -708,7 +722,9 @@ static void draw_measurement_badges(const scope_state_t *ss, const theme_t *th)
     const float km = scope_cal_volts_per_count(mc, mc == 2u ? ss->ch2.vdiv_idx
                                                             : ss->ch1.vdiv_idx);
 
-    if (havem) {
+    if (havem && mm->clipped) {
+        draw_one_badge(x, y1, "Vpp", MEAS_CLIP, th->warning, th);
+    } else if (havem) {
         /* pp_robust, not pp: raw max-min is noise-inflated by +4..+10% of
          * the commanded amplitude (EXP-19) — see scope_measure.h. */
         if (km > 0.0f) fmt_volts(buf, sizeof(buf), (float)mm->pp_robust * km);
@@ -719,7 +735,9 @@ static void draw_measurement_badges(const scope_state_t *ss, const theme_t *th)
     }
     x += BADGE_W + 2;
 
-    if (havem) {
+    if (havem && mm->clipped) {
+        draw_one_badge(x, y1, "Vrms", MEAS_CLIP, th->warning, th);
+    } else if (havem) {
         if (km > 0.0f) fmt_volts(buf, sizeof(buf), mm->ac_rms * km);
         else           fmt_counts(buf, sizeof(buf), (unsigned)(mm->ac_rms + 0.5f));
         draw_one_badge(x, y1, "Vrms", buf, colm, th);
@@ -767,7 +785,9 @@ static void draw_measurement_badges(const scope_state_t *ss, const theme_t *th)
     /* The other channel's peak to peak, named, in its colour. */
     {
         const char *lab = (oc == 2u) ? "CH2pp" : "CH1pp";
-        if (haveo) {
+        if (haveo && mo->clipped) {
+            draw_one_badge(x, y2, lab, MEAS_CLIP, th->warning, th);
+        } else if (haveo) {
             const float ko = scope_cal_volts_per_count(oc, oc == 2u ? ss->ch2.vdiv_idx
                                                                     : ss->ch1.vdiv_idx);
             if (ko > 0.0f) fmt_volts(buf, sizeof(buf), (float)mo->pp_robust * ko);
@@ -796,7 +816,9 @@ static void draw_measurement_badges(const scope_state_t *ss, const theme_t *th)
  * the compositor does not draw the badges. Called once per change, from the
  * first record at the new setting, so this is the same measurement cost the
  * full repaint it replaces paid per press -- NOT per live frame, which once
- * stalled acquisition (see the note at the end of draw_scope_live_frame). */
+ * stalled acquisition (see the note at the end of draw_scope_live_frame).
+ * main.c also calls it about 4 times a second while running, only on a new
+ * committed frame (ea785c5, #96), so a settled screen is not re-measured. */
 void scope_ui_badges_refresh(void)
 {
     draw_measurement_badges(scope_state_get(), theme_get());
@@ -2462,14 +2484,22 @@ static void xy_line_persist(int x0, int y0, int x1, int y1)
 }
 
 /* The X-Y view borrows the two vertical-offset references for its centring
- * servo below. Until 2026-11-26 it set both to 2048 on its first visit and
- * left wherever its servo got them on the way out: on my unit DAC1 2048 ->
- * 2723 and TMR13 2114 -> 2623 after one visit, moving each channel's 0 V by
- * 60-80 counts in the time view until a reboot. Now the display task notes
+ * servo below. Until 2026-11-27 it set both to 2048 on its first visit and
+ * left them wherever its servo got them on the way out: on s00500's unit
+ * DAC1 2048 -> 2723 and TMR13 2114 -> 2623 after one visit (that build armed
+ * TMR13 at 2114; main arms 2544), moving each channel's 0 V by 60-80 counts
+ * in the time view until a reboot. Now the display task notes
  * every scope frame's view (scope_xy_note_view, from main.c's scope_render):
  * entering X-Y saves the codes in force and starts the servo from them,
- * leaving restores them. The servo runs in the same task, so nothing races
- * the restore. A code of 0 (never armed: the emulator) is not restored. */
+ * leaving restores them. The display task also calls it with false when the
+ * mode key leaves the scope, since scope_view survives the mode change. The
+ * servo runs in the same task, so nothing races the restore. A code of 0
+ * (never armed: the emulator) is not restored.
+ *
+ * A `fpga scope center` or `trig raw` / `trig2 raw` done while in X-Y is
+ * overwritten by the restore on exit. That is deliberate: the servo fights
+ * those codes while X-Y is up, and the codes worth keeping are the ones the
+ * time view had. */
 static bool     xy_on;          /* the last scope frame was X-Y */
 static bool     xy_reseed;      /* entered: start the servo from the saved codes */
 static uint16_t xy_saved1, xy_saved2;

@@ -40,6 +40,17 @@ uint8_t meter_frame_history_head;
 static volatile uint32_t meter_reading_seq;
 static volatile uint8_t meter_writer_lock;
 
+/* The SoC echoed the function word we commanded (fpga.c sets it before each
+ * frame). Then a frame in an AC function IS an AC reading: the 45-65 Hz
+ * "line frequency" evidence below dates from when the SoC sat in its power-on
+ * auto mode and an ACV frame could be a DC one. */
+static volatile bool meter_fn_confirmed;
+
+void meter_data_set_function_confirmed(bool confirmed)
+{
+    meter_fn_confirmed = confirmed;
+}
+
 #ifdef METER_DATA_HOST_TESTS
 static meter_data_test_hook_fn meter_data_test_hook;
 #endif
@@ -970,7 +981,12 @@ static bool apply_stock_dcv_voltage_range_hint(meter_reading_t *r,
 {
     const dcv_stock_class_t *stock_class;
 
-    if (submode != 0) {
+    /* ACV (submode 1) is the same voltage frame family with the same range
+     * bits: unit #2, 2026-11-11, a 60 Hz square read "16320" + frame[8].7 ->
+     * 1.6320 V, as DCV reads 1.6384 V on the same signal. Only with
+     * frame[8].7: the other ranges' per-digit point bits rotate between
+     * frames in ACV (230 V fixtures), so they keep the frame's own point. */
+    if (submode != 0 && !(submode == 1 && (frame[8] & 0x80U))) {
         return false;
     }
 
@@ -1035,7 +1051,12 @@ static bool apply_stock_dcv_decimal_exponent(meter_reading_t *r,
 {
     const dcv_stock_class_t *stock_class;
 
-    if (submode != 0) {
+    /* ACV (submode 1) is the same voltage frame family with the same range
+     * bits: unit #2, 2026-11-11, a 60 Hz square read "16320" + frame[8].7 ->
+     * 1.6320 V, as DCV reads 1.6384 V on the same signal. Only with
+     * frame[8].7: the other ranges' per-digit point bits rotate between
+     * frames in ACV (230 V fixtures), so they keep the frame's own point. */
+    if (submode != 0 && !(submode == 1 && (frame[8] & 0x80U))) {
         return false;
     }
 
@@ -1214,6 +1235,7 @@ static void format_reading(meter_reading_t *r, uint8_t submode)
 
 void meter_data_init(void)
 {
+    meter_fn_confirmed = false;
     meter_reading_seq = 0;
     meter_writer_lock = 0;
     memset(&meter_reading, 0, sizeof(meter_reading));
@@ -1484,10 +1506,14 @@ void meter_data_process_frame(const volatile uint8_t *frame, uint8_t submode)
      * (VNEG at 0x08037166, documented in meter_math_pipeline_annotated.c since
      * 2026-04 but never implemented here). Bench, @saulvalenzuela23 #37:
      * -2.0030 V arrives as frame[2] = 0xB6 with frame[7] = 0x00, so the old
-     * rule below alone showed +2.003 V. frame[7] bit 0 is kept for DCV/DC
-     * current, where @Stlkv measured it on a -00.03 mA frame (EXP-205 5c). */
+     * rule below alone showed +2.003 V. frame[7] bit 0 is kept for DCV and
+     * DC A, where @Stlkv measured it on a -00.03 mA frame (EXP-205 5c), but
+     * no longer for DC mA: a stock unit (#101, 2026-11-27) sends frame[7] =
+     * 0x01 in every DC mA frame, +5.044 mA with a real current included,
+     * which the rule showed as -5.044 mA. There the bit goes with the "m" of
+     * the unit and frame[2] bit 4 alone is the sign. */
     r->negative = ((frame[2] & 0x10U) != 0U) ||
-                  ((submode == 0 || submode == 2 || submode == 3) &&
+                  ((submode == 0 || submode == 3) &&
                    (status & (1 << 0)) != 0);
 
     /* Parse flags from byte [6] */
@@ -1560,7 +1586,7 @@ void meter_data_process_frame(const volatile uint8_t *frame, uint8_t submode)
         return;
     }
 
-    if (submode_requires_ac_evidence(submode) &&
+    if (submode_requires_ac_evidence(submode) && !meter_fn_confirmed &&
         !frame_has_ac_evidence(submode, status, extra)) {
         r->reject_reason = METER_REJECT_MISSING_AC_EVIDENCE;
         METER_REJECT_FRAME();
@@ -1655,12 +1681,16 @@ void meter_data_process_frame(const volatile uint8_t *frame, uint8_t submode)
     uint8_t d2 = digit2;
     uint8_t d3 = digit3;
 
-    if (submode != 0 && submode != 6 && submode != 7 && (frame[2] & 0x08U) != 0U) {
+    if (submode != 0 && submode != 1 &&
+        submode != 6 && submode != 7 && (frame[2] & 0x08U) != 0U) {
         /*
          * frame[2].3 is the leading "1" of the 5-digit display (+10000 raw).
          * Proven in DCV (stock formatter) and, since 2026-10-03, in resistance
          * (@saulvalenzuela23 #37: 100.65 Ohm = 0xEC with digits "00.65"),
-         * where format_5digit() below shows it. Elsewhere it stays refused:
+         * where format_5digit() below shows it, and (2026-11-11, unit #2)
+         * in ACV: 1.6320 V on a 60 Hz 0-3.3 V square (2 V range), and
+         * mains "20.97" + leading 1 = 120.97 V (Fluke 121.3 V).
+         * Elsewhere it stays refused:
          * a 4-digit display with a silent +10000 is the mismatch this guards.
          */
         r->reject_reason = METER_REJECT_UNSUPPORTED_EXTENSION;
@@ -1696,13 +1726,23 @@ void meter_data_process_frame(const volatile uint8_t *frame, uint8_t submode)
          submode_requires_ac_evidence(submode)) &&
         frame_extra_is_empirical_line_frequency_hint(extra)) {
         r->aux_freq_hz = (float)extra;
+    } else if (submode == 1 && meter_fn_confirmed && extra != 0U) {
+        /* rx[10..11] is the SoC's frequency in Hz in ACV (60 Hz -> 0x003C,
+         * 1 kHz -> 0x03E9 on unit #2), as stock prints it in Auto. */
+        r->aux_freq_hz = (float)extra;
     }
 
     /* Format the display string and compute float value */
     r->result_class = METER_RESULT_NORMAL;
     r->continuity_beep = false;
     format_reading(r, submode);
-    (void)apply_stock_dcv_decimal_exponent(r, submode, frame);
+    if (!apply_stock_dcv_decimal_exponent(r, submode, frame) &&
+        submode == 1 && r->bcd_value >= 10000 &&
+        r->decimal_pos >= 1 && r->decimal_pos <= 3) {
+        /* ACV above the 2 V range: the leading 1 goes in front of the
+         * frame's own point ("20.97" + 1 -> 120.97 V on mains, unit #2). */
+        format_5digit(r, (uint8_t)(4u - r->decimal_pos));
+    }
     if (submode != 0 && r->decimal_pos == 0) {
         /* format_reading()'s divisor treats position 0 as four decimals and
          * leaves DCV to the class path above; outside DCV, no point means the
@@ -1717,8 +1757,11 @@ void meter_data_process_frame(const volatile uint8_t *frame, uint8_t submode)
      * probes read as " 0.17" on unit #2 and " 0.14" on unit #1, which is lead
      * resistance, not 0.5 Ohm). Measured on both units, EXP-27 / EXP-205:
      *
-     *   frame[7] & 0x04           upper band: digits are hundreds of ohms and
-     *                             carry no point ("2978" -> 297.8 kOhm)
+     *   frame[7] & 0x04           upper band, no point in the digits. With
+     *                             frame[8] bit 7 they are hundreds of ohms
+     *                             ("2978" -> 297.8 kOhm); without it they are
+     *                             kilohms, which stock writes as megaohms
+     *                             with three decimals ("3006" -> 3.006 MOhm)
      *   a point in the frame      the text as shown; frame[6] upper nibble 4
      *                             is the kOhm regime ("9.924" -> 9.924 kOhm),
      *                             otherwise ohms (" 0.17" -> 0.17 Ohm)
@@ -1733,7 +1776,16 @@ void meter_data_process_frame(const volatile uint8_t *frame, uint8_t submode)
         char *s = r->display_str;
         bool kohm_regime = (flags & 0xF0U) == 0x40U;
 
-        if (status & 0x04U) {
+        if ((status & 0x04U) && !(frame[8] & 0x80U)) {
+            /* The megaohm range above 2 MOhm. Measured 2026-12-03 on a stock
+             * unit with 1 MOhm resistors in series, in Resistance and in
+             * Automatic: three sent 3006 (stock 3.006 MOhm, a Brymen BM869s
+             * 3.0064 MOhm) and five sent 5004 (stock 5.004, the Brymen
+             * 5.0290). Read as hundreds of ohms they came out a tenth:
+             * 300.6 and 500.4 kOhm. */
+            format_5digit(r, 3);
+            r->unit_suffix = "MOhm";
+        } else if (status & 0x04U) {
             float kohm = (float)r->bcd_value * 0.1f;
             r->value = kohm;
             r->unit_suffix = "kOhm";
@@ -1773,6 +1825,22 @@ void meter_data_process_frame(const volatile uint8_t *frame, uint8_t submode)
             r->bar_fraction = abs_v / full_scale;
             if (r->bar_fraction > 1.0f) r->bar_fraction = 1.0f;
         }
+    }
+
+    /*
+     * DC A, lowest range: frame[8] bit 7 with no point in the digits is four
+     * decimals, the reading resistance and DCV already give that bit. A retail
+     * unit on stock V1.2.0 (#101) sent digits "0007" with frame[8] = 0x81
+     * while stock's own state held -0.0007 (0x20001028), 4 in its decimals
+     * byte (0x2000102C) and the unit code A; the X.XXX fallback made that
+     * -0.007 A. Those frames, all taken with nothing on the 10 A socket, are
+     * the evidence, so this is DC A with exactly these bits and nothing wider.
+     */
+    if (submode == 3 && !frame_dp && (frame[8] & 0x80U)) {
+        format_5digit(r, 4);
+        float abs_a = r->value < 0.0f ? -r->value : r->value;
+        r->bar_fraction = abs_a / bar_full_scale[submode];
+        if (r->bar_fraction > 1.0f) r->bar_fraction = 1.0f;
     }
 
     /*

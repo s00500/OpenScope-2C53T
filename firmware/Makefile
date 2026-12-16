@@ -511,6 +511,17 @@ $(BUILD_DIR)/test_meter_data: tests/test_meter_data.c src/drivers/meter_data.c s
 test-meter-data: $(BUILD_DIR)/test_meter_data
 	$<
 
+# The decoder against stock V1.2.0's own readings: frames one retail unit's
+# meter chip sent, each with what stock had on screen for it. See
+# tests/test_meter_stock_corpus.c and the fixture's header for where they
+# come from.
+$(BUILD_DIR)/test_meter_stock_corpus: tests/test_meter_stock_corpus.c tests/fixtures/meter_stock_frames.h src/drivers/meter_data.c src/drivers/meter_data.h src/drivers/fpga_meter_plan.c src/drivers/fpga_meter_plan.h | $(BUILD_DIR)
+	$(HOST_CC) -std=gnu11 -Wall -Wextra -DMETER_DATA_HOST_TESTS -Isrc/drivers -Itests $< src/drivers/meter_data.c src/drivers/fpga_meter_plan.c -lm -pthread -o $@
+
+.PHONY: test-meter-stock-corpus
+test-meter-stock-corpus: $(BUILD_DIR)/test_meter_stock_corpus
+	$<
+
 $(BUILD_DIR)/test_meter_auto: tests/test_meter_auto.c src/drivers/meter_auto.c src/drivers/meter_auto.h src/drivers/meter_data.h src/drivers/fpga_meter_plan.c src/drivers/fpga_meter_plan.h | $(BUILD_DIR)
 	$(HOST_CC) -std=gnu11 -Wall -Wextra -Isrc/drivers $< src/drivers/meter_auto.c src/drivers/fpga_meter_plan.c -lm -o $@
 
@@ -559,14 +570,21 @@ test-scope-measure: $(BUILD_DIR)/test_scope_measure
 $(BUILD_DIR)/test_scope_cal: tests/test_scope_cal.c src/ui/scope_cal.c src/ui/scope_cal.h | $(BUILD_DIR)
 	$(HOST_CC) -std=gnu11 -Wall -Wextra -Isrc/ui $< src/ui/scope_cal.c -lm -o $@
 
+# The same tests with a source scale other than 1.0: at 1.0 a lookup that
+# skipped the multiply would pass (review of #112).
+SCOPE_CAL_SCALED := -DSCOPE_CAL_SCALED_TEST -DSCOPE_CAL_SOURCE_SCALE=0.75f
+$(BUILD_DIR)/test_scope_cal_scaled: tests/test_scope_cal.c src/ui/scope_cal.c src/ui/scope_cal.h | $(BUILD_DIR)
+	$(HOST_CC) -std=gnu11 -Wall -Wextra $(SCOPE_CAL_SCALED) -Isrc/ui $< src/ui/scope_cal.c -lm -o $@
+
 # Per-channel, per-range vertical calibration. Tests the PROPERTIES that stop
 # this table failing the way its two hardcoded predecessors did: uncalibrated
 # ranges must return exactly zero, out-of-domain channels must refuse rather
 # than clamp, the source-scale factor must reach every row uniformly (so one
 # calibrated measurement can rescale the instrument), and the MEASURED tier's
 # agreement/doubling claims must actually hold.
-test-scope-cal: $(BUILD_DIR)/test_scope_cal
-	$<
+test-scope-cal: $(BUILD_DIR)/test_scope_cal $(BUILD_DIR)/test_scope_cal_scaled
+	$(BUILD_DIR)/test_scope_cal
+	$(BUILD_DIR)/test_scope_cal_scaled
 
 $(BUILD_DIR)/test_fw_loader: tests/test_fw_loader.c src/drivers/fw_loader.c src/drivers/fw_loader.h | $(BUILD_DIR)
 	$(HOST_CC) -std=gnu11 -Wall -Wextra -DFW_LOADER_HOST_TEST -Isrc/drivers $< src/drivers/fw_loader.c -o $@
@@ -582,6 +600,16 @@ $(BUILD_DIR)/test_fw_loader: tests/test_fw_loader.c src/drivers/fw_loader.c src/
 # equivalent to make and conflicts with nobody.
 .PHONY: test-fw-loader
 test-fw-loader: $(BUILD_DIR)/test_fw_loader
+	$<
+
+# Endpoint flag-clear fix behind the CDC hangs (#39): models the register's
+# write semantics; the vendor macro is the negative control and must lose the
+# completion that lands mid-write.
+.PHONY: test-usb-ept-flags
+$(BUILD_DIR)/test_usb_ept_flags: tests/test_usb_ept_flags.c src/drivers/usb_ept_flags.h | $(BUILD_DIR)
+	$(HOST_CC) -std=gnu11 -Wall -Wextra -Werror $< -o $@
+
+test-usb-ept-flags: $(BUILD_DIR)/test_usb_ept_flags
 	$<
 
 .PHONY: test-esp-comm test-remote-proto
@@ -615,6 +643,11 @@ $(BUILD_DIR)/test_scope_cursor: tests/test_scope_cursor.c src/ui/scope_cursor.c 
 	$(HOST_CC) -std=gnu11 -Wall -Wextra -Isrc/ui $< \
 		src/ui/scope_cursor.c src/ui/scope_cal.c src/ui/scope_timebase.c -lm -o $@
 
+$(BUILD_DIR)/test_scope_cursor_scaled: tests/test_scope_cursor.c src/ui/scope_cursor.c src/ui/scope_cursor.h \
+                                       src/ui/scope_cal.c src/ui/scope_timebase.c | $(BUILD_DIR)
+	$(HOST_CC) -std=gnu11 -Wall -Wextra $(SCOPE_CAL_SCALED) -Isrc/ui $< \
+		src/ui/scope_cursor.c src/ui/scope_cal.c src/ui/scope_timebase.c -lm -o $@
+
 # Cursor delta readouts. The cursor is the one feature whose whole purpose is
 # measurement, and its units used to come from two floats nothing ever updated.
 # The tests assert the two properties that stop that returning: the answer must
@@ -622,8 +655,9 @@ $(BUILD_DIR)/test_scope_cursor: tests/test_scope_cursor.c src/ui/scope_cursor.c 
 # and where there is no calibration there must be no unit. Includes four
 # negative controls, among them the historical constants transcribed verbatim.
 .PHONY: test-scope-cursor
-test-scope-cursor: $(BUILD_DIR)/test_scope_cursor
-	$<
+test-scope-cursor: $(BUILD_DIR)/test_scope_cursor $(BUILD_DIR)/test_scope_cursor_scaled
+	$(BUILD_DIR)/test_scope_cursor
+	$(BUILD_DIR)/test_scope_cursor_scaled
 
 $(BUILD_DIR)/test_scope_freq: tests/test_scope_freq.c src/ui/scope_freq.c src/ui/scope_freq.h | $(BUILD_DIR)
 	$(HOST_CC) -std=gnu11 -O2 -Wall -Wextra -Isrc/ui $< src/ui/scope_freq.c -lm -o $@
@@ -725,6 +759,19 @@ $(BUILD_DIR)/test_move_mode: tests/test_move_mode.c src/ui/move_mode.h | $(BUILD
 test-move-mode: $(BUILD_DIR)/test_move_mode
 	$<
 
+# Font drawing against counting LCD stubs: right-aligned edge labels keep
+# their last glyph, opaque strings own the gaps between glyphs. Each with a
+# negative control. See tests/test_font.c.
+$(BUILD_DIR)/test_font: tests/test_font.c src/fonts/font.c src/fonts/font.h \
+                        src/fonts/font_small.c src/fonts/font_medium.c \
+                        src/fonts/font_large.c src/fonts/font_xlarge.c | $(BUILD_DIR)
+	$(HOST_CC) -std=gnu11 -Wall -Wextra -Werror -Isrc/fonts -Isrc/drivers $< src/fonts/font.c \
+		src/fonts/font_small.c src/fonts/font_medium.c src/fonts/font_large.c \
+		src/fonts/font_xlarge.c -o $@
+
+test-font: $(BUILD_DIR)/test_font
+	$<
+
 # Boot classification for the charge screen (drivers/power.c): which resets
 # land on the charge screen and which boot, with four wrong classifiers as
 # negative controls. See tests/test_power_boot.c.
@@ -822,7 +869,7 @@ $(BUILD_DIR)/test_continuity_veto: tests/test_continuity_veto.c src/drivers/cont
 test-continuity-veto: $(BUILD_DIR)/test_continuity_veto
 	$<
 
-.PHONY: test-autoset all clean disasm size renode soak-test soak-quick flash flash-dfu bootloader flash-bootloader flash-all guest guest-warmtest guest-usart-silent emu test-meter-data test-meter-auto test-meter-voltage-wave test-fpga-meter-plan test-stock-meter-literals test-meter test-scope-measure test-scope-cal test-scope-timebase test-scope-freq test-redraw-gate test-band-holes test-trig-menu test-move-mode test-display-trace test-scope-vmap test-fft-live test-trig-edge test-acq-gate test-mask-pf test-siggen test-fuse test-config-persist guest-persist guest-caldump guest-coldtrace-slow guest-coldtrace-la guest-debugclk guest-configA-gap guest-configA-csdummy guest-configA-gapless guest-bringup guest-bringup-bb guest-bringup-bb-slow guest-coldtrace-hwspi guest-bringup-bb-faithful fpga-alt-header guest-coldtrace-meter test-bode test-shmem-layout
+.PHONY: test-autoset all clean disasm size renode soak-test soak-quick flash flash-dfu bootloader flash-bootloader flash-all guest guest-warmtest guest-usart-silent emu test-meter-data test-meter-auto test-meter-voltage-wave test-fpga-meter-plan test-stock-meter-literals test-meter test-scope-measure test-scope-cal test-scope-timebase test-scope-freq test-redraw-gate test-band-holes test-trig-menu test-move-mode test-display-trace test-scope-vmap test-fft-live test-trig-edge test-acq-gate test-mask-pf test-siggen test-fuse test-config-persist guest-persist guest-caldump guest-coldtrace-slow guest-coldtrace-la guest-debugclk guest-configA-gap guest-configA-csdummy guest-configA-gapless guest-bringup guest-bringup-bb guest-bringup-bb-slow guest-coldtrace-hwspi guest-bringup-bb-faithful fpga-alt-header guest-coldtrace-meter test-bode test-shmem-layout test-font
 
 # Bode sweep maths (step frequency, gain/phase, -3 dB bandwidth) and
 # bode_init(), which since the 2026-11-11 RAM diet fills a caller-owned result

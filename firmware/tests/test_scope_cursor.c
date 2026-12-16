@@ -49,8 +49,9 @@ static int failures = 0;
 /* The codes and ranges the tables call MEASURED, stated here independently of
  * the tables so that retiering a row without revisiting these tests shows up
  * as a failure rather than as a silently weaker test. */
-static const uint8_t measured_codes[]  = { 0x0Eu, 0x0Fu, 0x10u };
-static const uint8_t measured_ranges[] = { 0u, 1u, 2u, 3u, 4u, 5u, 6u, 7u };  /* 3/4 EXP-89, 0-2 EXP-92 */
+static const uint8_t measured_codes[]  = { 0x04u, 0x06u, 0x08u, 0x0Au, 0x0Du,
+                                           0x0Eu, 0x0Fu, 0x10u };
+static const uint8_t measured_ranges[] = { 0u, 1u, 2u, 3u, 4u, 5u, 6u, 7u };
 static const uint8_t provisional_ranges[] = { 8u, 9u };
 
 /* A believable vertical transform: the fixed ("true volts/div") render path
@@ -156,9 +157,10 @@ static void test_one_over_dt(void)
     r = scope_cursor_one_over_dt(code, 0);
     CHECK(r.unit == SCOPE_CURSOR_UNIT_NONE, "dx=0 must refuse");
 
-    /* No rate => no Hz either; 1/samples has no unit to fall back to.
-     * 0x05: since EXP-81 (2026-11-26) only 0x00-0x05 have no rate. */
-    r = scope_cursor_one_over_dt(0x05u, 100);
+    /* No rate => no Hz either; 1/samples has no unit to fall back to. Since
+     * EXP-74 every real code has a rate, so the refusal is exercised with a
+     * code past the end of the table. */
+    r = scope_cursor_one_over_dt((uint8_t)SCOPE_TIMEBASE_CODE_COUNT, 100);
     CHECK(r.unit == SCOPE_CURSOR_UNIT_NONE,
           "a code without a rate must not produce a frequency");
 }
@@ -167,10 +169,11 @@ static void test_one_over_dt(void)
 
 static void test_unmeasured_timebase_falls_back_to_samples(void)
 {
-    /* Since EXP-81 (2026-11-26) only 0x00-0x05 have no rate; 0x06-0x0C,
-     * which this test used to exercise (0x08 is the power-on default), are
-     * measured now and read seconds. */
-    static const uint8_t none_codes[] = { 0x00u, 0x02u, 0x04u, 0x05u };
+    /* Since EXP-74 (2026-11-09) every code 0x00-0x14 has a measured rate, so
+     * the fallback is exercised with codes past the end of the table. The
+     * path itself must keep working: a future unmeasured code lands here. */
+    static const uint8_t none_codes[] = { (uint8_t)SCOPE_TIMEBASE_CODE_COUNT,
+                                          0x20u, 0xFFu };
 
     for (unsigned i = 0; i < sizeof(none_codes); i++) {
         const uint8_t code = none_codes[i];
@@ -193,9 +196,9 @@ static void test_unmeasured_timebase_falls_back_to_samples(void)
 
 static void test_uncalibrated_range_falls_back_to_counts(void)
 {
+    /* Every range has a gain since 2026-11-27 (docs/calibration/scope_gain.md),
+     * so "no calibration" is reached one past the last range. */
     for (uint8_t ch = 1; ch <= 2; ch++) {
-        /* Every real range has a gain since EXP-92; the fallback is what a
-         * range without one (here: past the end) still gets. */
         for (uint8_t rg = SCOPE_CAL_RANGE_COUNT; rg <= SCOPE_CAL_RANGE_COUNT; rg++) {
             CHECK(scope_cal_volts_per_count(ch, rg) == 0.0f,
                   "ch%u r%u was supposed to be uncalibrated", ch, rg);
@@ -274,17 +277,24 @@ static void test_provisional_ranges_are_marked(void)
 
 static void test_provisional_timebase_is_marked(void)
 {
-    /* 0x06: EXP-81 has one usable tone there (1.8 cycles per record).
-     * (Until 2026-11-26 this test used 0x0D, which EXP-81 measured.) */
-    CHECK(scope_timebase_get_tier(0x06u) == SCOPE_TB_PROVISIONAL,
-          "0x06 tier changed — update this test with the evidence");
+    /* EXP-74 measured every code, so no timebase is PROVISIONAL any more and
+     * none may carry the tilde. (The tilde path itself stays covered by the
+     * provisional voltage ranges above.) 0x0D was the last provisional code. */
+    for (uint8_t c = 0; c < SCOPE_TIMEBASE_CODE_COUNT; c++)
+        CHECK(scope_timebase_get_tier(c) == SCOPE_TB_MEASURED,
+              "0x%02X tier changed; update this test with the evidence", c);
 
-    const scope_cursor_reading_t r = scope_cursor_delta_t(0x06u, 100);
-    CHECK(r.confidence == SCOPE_CURSOR_PROVISIONAL, "0x06 must be provisional");
+    const scope_cursor_reading_t r = scope_cursor_delta_t(0x0Du, 100);
+    CHECK(r.confidence == SCOPE_CURSOR_MEASURED, "0x0D must be measured");
 
     char s[16];
     scope_cursor_format(&r, s, sizeof(s));
-    CHECK(s[0] == '~', "0x06 must carry the tilde, got %s", s);
+    CHECK(s[0] != '~', "0x0D must not carry the tilde, got %s", s);
+
+    /* A 125 MS/s interval is written in ns, not rounded to 0us. */
+    const scope_cursor_reading_t f = scope_cursor_delta_t(0x04u, 10);
+    scope_cursor_format(&f, s, sizeof(s));
+    CHECK(strstr(s, "80ns") != NULL, "10 samples at 125 MS/s are 80ns, got %s", s);
 }
 
 /* ── 4. formatting ──────────────────────────────────────────────────── */
@@ -305,7 +315,7 @@ static void test_formatting(void)
     scope_cursor_format(&r, s, sizeof(s));
     CHECK(s[0] == '-', "negative dt must print a sign, got %s", s);
 
-    /* 100 samples at 12,500 S/s = 8.00 ms (EXP-81). */
+    /* 100 samples at 12,500 S/s (EXP-74) = 8.00 ms. */
     r = scope_cursor_delta_t(0x10u, 100);
     scope_cursor_format(&r, s, sizeof(s));
     CHECK(strcmp(s, "8.00ms") == 0, "expected 8.00ms, got %s", s);
@@ -414,7 +424,7 @@ static void negctl_source_scale_reaches_the_cursor(void)
      * would see. The raw bench figure is stated here independently of the
      * table for the same reason test_scope_cal.c states them.
      */
-    const float raw_ch1_r6_mv_per_count = 39.79f;   /* EXP-83, my unit */
+    const float raw_ch1_r6_mv_per_count = 39.63f;   /* docs/calibration/scope_gain.md */
     const scope_cursor_vmap_t m = vmap(1u, 6u, 1.0f);
     const float got = scope_cursor_delta_v(&m, 1).value;
 
@@ -428,6 +438,12 @@ static void negctl_source_scale_reaches_the_cursor(void)
 
 int main(void)
 {
+#ifdef SCOPE_CAL_SCALED_TEST
+    /* The *_scaled build: with a unity scale the source-scale negative
+     * control below could not tell whether the multiply is applied. */
+    CHECK(SCOPE_CAL_SOURCE_SCALE != 1.0f,
+          "the scaled build must set a source scale other than 1.0");
+#endif
     test_time_comes_from_the_rate_table();
     test_volts_come_from_the_gain_table();
     test_the_vertical_transform_is_the_renderers();

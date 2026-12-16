@@ -485,7 +485,7 @@ static void scope_render(uint32_t frame, redraw_action_t action)
 
 #ifdef FEATURE_FFT
     /* X-Y borrows the offset references; this restores them when it is
-     * left (scope_ui.c, 2026-11-26). */
+     * left (scope_ui.c, 2026-11-27). */
     scope_xy_note_view(scope_view == SCOPE_VIEW_XY);
     if (scope_view == SCOPE_VIEW_FFT)       { ui_scope_full_draws++;
                                               draw_fft_screen();        return; }
@@ -597,6 +597,13 @@ static void vDisplayTask(void *pvParameters)
                 scope_entered_frame = frame;
                 ui_popup_overlay_cancel();    /* scope popups are the scope's own */
             }
+#ifdef FEATURE_FFT
+            /* Leaving the scope while in X-Y: scope_view survives the mode
+             * change and scope_render stops running, so restore the offset
+             * references here. Coming back into X-Y saves them again. */
+            if (current_mode != MODE_OSCILLOSCOPE)
+                scope_xy_note_view(false);
+#endif
             redraw_gate_invalidate(&scope_gate);
             redraw_gate_invalidate(&siggen_gate);
             last_rendered_mode = current_mode;
@@ -840,6 +847,30 @@ static void vDisplayTask(void *pvParameters)
                     }
                 }
             }
+#ifndef EMULATOR_BUILD
+            /* Measurement badges: refresh at most every 250 ms, only when a
+             * new capture has been committed, never on a heartbeat frame.
+             * The 2026-08-14 attempt ran this at the capture rate from the
+             * compositor and stalled acquisition; this is ~4 Hz, and it is
+             * the same work every full repaint already does. */
+            {
+                static uint32_t g_badge_gen;
+                const uint32_t gen = fpga_acq_frame_generation();
+#ifdef FEATURE_FFT
+                const bool badge_view = (scope_view == SCOPE_VIEW_TIME);
+#else
+                const bool badge_view = true;
+#endif
+                if (badge_view && ss_anim->running
+                    && (frame % 5) == 2 && (frame % 7) != 0
+                    && (frame - scope_entered_frame) >= 10
+                    && (gen & 1u) == 0u && gen != g_badge_gen
+                    && fpga_data_ready() && !scope_popup_active()) {
+                    scope_ui_badges_refresh();
+                    g_badge_gen = gen;
+                }
+            }
+#endif
             if (ss_anim->running) {
                 /* ── Scope heartbeat / acquisition re-arm ───────────
                  * Keep the existing warmup and cadence for now, but use the

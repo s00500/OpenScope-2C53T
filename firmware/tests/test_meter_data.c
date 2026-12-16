@@ -1866,8 +1866,12 @@ static int test_zero_detect_does_not_clamp_nonzero_range_hunting_frame(void)
     return 1;
 }
 
-static int test_acv_rejects_unimplemented_plus_10000_extension(void)
+static int test_acv_plus_10000_extension_is_the_leading_one(void)
 {
+    /* Was: refused as unproven. Unit #2 (2026-11-11) proved frame[2].3 in
+     * ACV is the leading 1 in front of the frame's own point (mains "20.97"
+     * -> 120.97 V against a Fluke's 121.3 V), so this 230 V-family frame with
+     * the bit set reads its 5-digit value instead of "---". */
     uint8_t frame[12] = {
         0x5A, 0xA5, 0xA5, 0xAD, 0xED, 0xBF,
         0x0D, 0x00, 0x02, 0x00, 0x00, 0x31,
@@ -1876,9 +1880,11 @@ static int test_acv_rejects_unimplemented_plus_10000_extension(void)
 
     meter_data_init();
     process_frame(frame, 1);
-    ASSERT(!meter_reading.valid);
-    ASSERT(meter_reading.reject_reason == METER_REJECT_UNSUPPORTED_EXTENSION);
-    ASSERT(expect_payload_cleared("---"));
+    printf("    synthetic +1: valid=%d '%s' value=%.2f\n", meter_reading.valid,
+           meter_reading.display_str, (double)meter_reading.value);
+    ASSERT(meter_reading.valid);
+    ASSERT(meter_reading.bcd_value >= 10000);
+    ASSERT(meter_reading.display_str[0] == '1');
     return 1;
 }
 
@@ -1894,6 +1900,75 @@ static int test_current_rejects_unimplemented_plus_10000_extension(void)
     ASSERT(!meter_reading.valid);
     ASSERT(meter_reading.reject_reason == METER_REJECT_UNSUPPORTED_EXTENSION);
     ASSERT(expect_payload_cleared("---"));
+    return 1;
+}
+
+/*
+ * DC A with nothing on the 10 A socket, from a retail unit running stock
+ * V1.2.0 (#101): three frames its meter SoC sent, each read together with
+ * stock's own state for it. frame[8] is 0x81, the A annunciator plus bit 7,
+ * and no digit carries a point. Stock's state held the value expected here
+ * (0x20001028), 4 in its decimals byte (0x2000102C) and the unit code A. In
+ * AC A, same digits and same frame[8], the screen was noted by hand as
+ * "0.0007A".
+ */
+static int test_dca_lowest_range_frames_read_as_stock_has_them(void)
+{
+    static const struct {
+        uint8_t frame[12];
+        const char *display;
+        float value;
+    } cases[] = {
+        { { 0x5A, 0xA5, 0xF6, 0xEB, 0xEB, 0x8B, 0x0A, 0x00, 0x81, 0x00, 0x00, 0xFF },
+          "-0.0007", -0.0007f },
+        { { 0x5A, 0xA5, 0xF6, 0xEB, 0xEB, 0xEB, 0x07, 0x00, 0x81, 0x00, 0x00, 0xEF },
+          "-0.0006", -0.0006f },
+        { { 0x5A, 0xA5, 0xE6, 0xEB, 0xEB, 0xEB, 0x0B, 0x00, 0x81, 0x00, 0x00, 0xFF },
+          "0.0000", 0.0f },
+    };
+
+    for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        meter_data_init();
+        process_frame(cases[i].frame, 3);
+        ASSERT(meter_reading.reject_reason == METER_REJECT_NONE);
+        ASSERT(expect_normal_reading(cases[i].display, "A",
+                                     cases[i].value, 0.00001f));
+    }
+    return 1;
+}
+
+/*
+ * The same range with a current flowing, same stock unit (2026-11-27), each
+ * frame read together with stock's own state: 4 in its decimals byte
+ * (0x2000102C), the unit code A, and the value expected here (0x20001028).
+ *   - 5 V through 1 kOhm with a second meter in series, which read 0.0048 A:
+ *     stock held 0.0041 A;
+ *   - about 0.9 A from a 9 V battery, falling as it drained (a second meter
+ *     read about 0.84 A): the first and the last frame of that capture.
+ * Before the DC A fix these read 0.041 A, -9.124 A and -8.267 A.
+ */
+static int test_dca_lowest_range_frames_with_a_real_current(void)
+{
+    static const struct {
+        uint8_t frame[12];
+        const char *display;
+        float value;
+    } cases[] = {
+        { { 0x5A, 0xA5, 0xE6, 0xEB, 0x4B, 0x0E, 0x0A, 0x00, 0x81, 0x00, 0x01, 0x14 },
+          "0.0041", 0.0041f },
+        { { 0x5A, 0xA5, 0xD6, 0x0F, 0xAA, 0x4D, 0x0E, 0x00, 0x81, 0x00, 0x01, 0x18 },
+          "-0.9124", -0.9124f },
+        { { 0x5A, 0xA5, 0xF6, 0xAF, 0xED, 0x87, 0x0A, 0x00, 0x81, 0x00, 0x01, 0x16 },
+          "-0.8267", -0.8267f },
+    };
+
+    for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        meter_data_init();
+        process_frame(cases[i].frame, 3);
+        ASSERT(meter_reading.reject_reason == METER_REJECT_NONE);
+        ASSERT(expect_normal_reading(cases[i].display, "A",
+                                     cases[i].value, 0.00001f));
+    }
     return 1;
 }
 
@@ -2788,6 +2863,47 @@ static int test_live_resistance_bands_unit2_and_unit1(void)
 }
 
 /*
+ * Megaohms. With frame[7] bit 2 and frame[8] bit 7, stock shows the digits
+ * as "x.xxxx" MOhm (0.9473 and 1.0048 MOhm on this unit; the 297.8 kOhm
+ * frame above carries the same bits). Without bit 7 the same four digits
+ * are "x.xxx" MOhm.
+ *
+ * Frames from a retail unit on stock V1.2.0, 2026-12-03: three and five
+ * 1 MOhm resistors in series, in the Resistance function and in stock's
+ * Automatic. The text of each case is what stock's own state held for that
+ * frame (unit code MOhm, three decimals). A Brymen BM869s on the same two
+ * chains read 3.0064 and 5.0290 MOhm. The fifth frame is the one megaohm
+ * reading of this range in the earlier logs, taken with fingers across the
+ * probes.
+ */
+static int test_megaohms_without_bit7_have_three_decimals(void)
+{
+    static const struct { const char *hex, *disp; float mohm; } cases[] = {
+        { "5AA584FFEBEB0724000000CF", "3.006", 3.006f },   /* Resistance, 3 x 1 MOhm */
+        { "5AA5C4F7EB4B0E24000000CD", "5.004", 5.004f },   /* Resistance, 5 x 1 MOhm */
+        { "5AA584FF0B4A0E24000000D4", "3.014", 3.014f },   /* Automatic,  3 x 1 MOhm */
+        { "5AA5C4F7EB8B0A24000000D6", "5.007", 5.007f },   /* Automatic,  5 x 1 MOhm */
+        { "5AA5445EEE0F0A24000000C8", "4.481", 4.481f },   /* Automatic,  fingers    */
+    };
+    uint8_t frame[12];
+
+    meter_data_init();
+    for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        raw_frame(frame, cases[i].hex);
+        process_frame(frame, 6);
+        ASSERT(expect_normal_reading(cases[i].disp, "MOhm", cases[i].mohm, 0.0005f));
+        ASSERT(!meter_reading.is_ac);
+    }
+
+    /* With bit 7, one 1 MOhm resistor: stock 1.0048 MOhm, the Brymen
+     * 1.0059 MOhm. This range is not touched. */
+    raw_frame(frame, "5AA5ECEB4BEE0F24800000D1");
+    process_frame(frame, 6);
+    ASSERT(expect_normal_reading("1005", "kOhm", 1004.8f, 0.05f));
+    return 1;
+}
+
+/*
  * frame[7] bit 2 is the x100 resistance range, and the same bit is the AC
  * diagnostic for the voltage and current families (`meter_data.h`: "frame[7].2
  * diagnostic only; not AC confidence"). Nothing downstream trusts it, but a
@@ -2862,6 +2978,38 @@ static int test_live_capacitance_frames_self_describe(void)
     process_frame(frame, 9);
     ASSERT(!meter_reading.valid);
     ASSERT(meter_reading.reject_reason == METER_REJECT_UNSUPPORTED_EXTENSION);
+    return 1;
+}
+
+/*
+ * DC mA with a current flowing, from the stock unit of #101 (2026-11-27):
+ * 5 V through 1 kOhm and a second meter in series, which read +5.051 mA.
+ * Each frame was read together with stock's own state, which held +5.044
+ * and +5.043 (0x20001028) with the unit code mA. frame[7] is 0x01 in them,
+ * as in every DC mA and AC mA frame of that unit, positive, zero or
+ * negative: there it goes with the "m" of the unit and is not a sign.
+ * frame[2] bit 4, the sign, is clear in the first two and set in the third,
+ * an idle frame for which stock held -0.005.
+ */
+static int test_dcma_positive_current_is_not_negated_by_frame7_bit0(void)
+{
+    uint8_t frame[12];
+
+    meter_data_init();
+    raw_frame(frame, "5AA5C6F74B4E0E0101000111");
+    process_frame(frame, 2);
+    ASSERT(expect_normal_reading("5.044", "mA", 5.044f, 0.0005f));
+    ASSERT(!meter_reading.negative);
+
+    raw_frame(frame, "5AA5C6F74B8E0F0101000111");
+    process_frame(frame, 2);
+    ASSERT(expect_normal_reading("5.043", "mA", 5.043f, 0.0005f));
+    ASSERT(!meter_reading.negative);
+
+    raw_frame(frame, "5AA5F6FBEBCB0701010000EF");
+    process_frame(frame, 2);
+    ASSERT(expect_normal_reading("-0.005", "mA", -0.005f, 0.0005f));
+    ASSERT(meter_reading.negative);
     return 1;
 }
 
@@ -3102,11 +3250,64 @@ static int test_continuity_threshold_rule(void)
     return 1;
 }
 
+
+/* ACV on unit #2 (2026-11-11), the SoC confirmed on 0x050D. 60 Hz and 1 kHz
+ * 0-3.3 V squares from a G431 (Fluke 87-class: ~1.59 V AC). Both carry the
+ * leading 1 (frame[2].3) and the frequency in rx[10..11]. Before: "---". */
+static int test_acv_confirmed_function_real_frames(void)
+{
+    static const uint8_t f60[12] = { 0x5A,0xA5,0xED,0x87,0xAF,0xED,0x0B,0x00,0x82,0x00,0x00,0x3C };
+    static const uint8_t f1k[12] = { 0x5A,0xA5,0xCD,0x87,0xEF,0x0B,0x0A,0x00,0x82,0x00,0x03,0xE9 };
+
+    meter_data_init();
+    meter_data_set_function_confirmed(true);
+    process_frame(f60, 1);
+    printf("    60 Hz: dp=%u bcd=%u digits=%u%u%u%u f2=%02X\n", meter_reading.decimal_pos, (unsigned)meter_reading.bcd_value, meter_reading.digits[0], meter_reading.digits[1], meter_reading.digits[2], meter_reading.digits[3], f60[2]);
+    printf("    60 Hz: valid=%d '%s' %s value=%.4f f=%.0f reject=%d\n", meter_reading.valid,
+           meter_reading.display_str, meter_reading.unit_suffix, (double)meter_reading.value,
+           (double)meter_reading.aux_freq_hz, meter_reading.reject_reason);
+    ASSERT(meter_reading.valid);
+    ASSERT(close_to(meter_reading.value, 1.632f, 0.0005f));
+    ASSERT(strcmp(meter_reading.display_str, "1.6320") == 0);
+    ASSERT(close_to(meter_reading.aux_freq_hz, 60.0f, 0.001f));
+
+    meter_data_init();
+    meter_data_set_function_confirmed(true);
+    process_frame(f1k, 1);
+    printf("    1 kHz: valid=%d '%s' %s value=%.4f f=%.0f reject=%d\n", meter_reading.valid,
+           meter_reading.display_str, meter_reading.unit_suffix, (double)meter_reading.value,
+           (double)meter_reading.aux_freq_hz, meter_reading.reject_reason);
+    ASSERT(meter_reading.valid);
+    ASSERT(close_to(meter_reading.aux_freq_hz, 1001.0f, 0.001f));
+    ASSERT(close_to(meter_reading.value, 1.5301f, 0.0005f));
+
+    /* Mains on unit #2 (Fluke 121.3 V): "20.97" with the leading 1, 59 Hz. */
+    static const uint8_t fm[12] = { 0x5A,0xA5,0xAD,0xED,0xDB,0x8F,0x0A,0x00,0x02,0x00,0x00,0x3B };
+    meter_data_init();
+    meter_data_set_function_confirmed(true);
+    process_frame(fm, 1);
+    printf("    mains: valid=%d '%s' value=%.2f f=%.0f\n", meter_reading.valid,
+           meter_reading.display_str, (double)meter_reading.value, (double)meter_reading.aux_freq_hz);
+    ASSERT(meter_reading.valid);
+    ASSERT(strcmp(meter_reading.display_str, "120.97") == 0);
+    ASSERT(close_to(meter_reading.value, 120.97f, 0.01f));
+    ASSERT(close_to(meter_reading.aux_freq_hz, 59.0f, 0.001f));
+
+    /* Without the echo the old guard stands: 1 kHz is not line frequency. */
+    meter_data_init();
+    meter_data_set_function_confirmed(false);
+    process_frame(f1k, 1);
+    ASSERT(!meter_reading.valid);
+    ASSERT(meter_reading.reject_reason == METER_REJECT_MISSING_AC_EVIDENCE);
+    return 1;
+}
+
 int main(void)
 {
     printf("Meter data frame tests\n");
 
     TEST(segment_frame_builder_exercises_cross_byte_lookup);
+    TEST(acv_confirmed_function_real_frames);
     TEST(dcv_5v_frame_keeps_verified_decimal_and_unit);
     TEST(dcv_live_5v_frame_uses_stock_range_hint);
     TEST(dcv_live_32v_frame_uses_stock_range_hint);
@@ -3134,6 +3335,7 @@ int main(void)
     TEST(live_frames_carry_their_own_decimal_point);
     TEST(live_resistance_bands_unit2_and_unit1);
     TEST(resistance_band_bit_is_not_ac);
+    TEST(megaohms_without_bit7_have_three_decimals);
     TEST(live_capacitance_frames_self_describe);
     TEST(live_ol_second_spelling_and_leading_blanks);
     TEST(saul_frames_37);
@@ -3158,8 +3360,10 @@ int main(void)
     TEST(passive_zero_detect_short_frames_report_short_state);
     TEST(zero_detect_short_frames_report_terminal_zero_modes);
     TEST(zero_detect_does_not_clamp_nonzero_range_hunting_frame);
-    TEST(acv_rejects_unimplemented_plus_10000_extension);
+    TEST(acv_plus_10000_extension_is_the_leading_one);
     TEST(current_rejects_unimplemented_plus_10000_extension);
+    TEST(dca_lowest_range_frames_read_as_stock_has_them);
+    TEST(dca_lowest_range_frames_with_a_real_current);
     TEST(mixed_special_voltage_digits_do_not_become_numeric_dcv);
     TEST(frame6_0x40_is_not_a_global_resistance_family_marker);
     TEST(voltage_mode_mains_frame_uses_stock_range_hint);
@@ -3179,6 +3383,7 @@ int main(void)
     TEST(stock_fsm_debug_fields_follow_mode_and_frames);
     TEST(large_current_submodes_use_active_local_range_state);
     TEST(current_submodes_do_not_expose_unproven_microamp_unit);
+    TEST(dcma_positive_current_is_not_negated_by_frame7_bit0);
     TEST(snapshot_returns_coherent_latest_completed_reading);
     TEST(snapshot_rejects_concurrent_two_writer_window);
     TEST(continuity_threshold_rule);

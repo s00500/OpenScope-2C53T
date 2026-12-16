@@ -78,6 +78,10 @@
 
 static usbd_core_type usb_core_dev;
 
+/* Lost CDC OUT completions the shell task recovered (usb_rx_recover_lost_completion).
+ * Stays 0 while the flag-clear fix in usb_conf.h holds; printed by `status`. */
+static uint32_t usb_rx_lost_completions;
+
 /* ═══════════════════════════════════════════════════════════════════
  * USB Delay Helpers (required by USB middleware via usb_conf.h)
  * ═══════════════════════════════════════════════════════════════════ */
@@ -842,13 +846,14 @@ static void cmd_status(void)
     usb_debug_printf(
         "PC0 edges: %lu\r\n"
         "acq latency: %lu ms (strobe -> commit, last cycle); poll reads before it: %lu (total %lu)\r\n"
-        "acq edge filter: %s  kept %lu  dropped %lu  unclassified %lu\r\n"
+        "acq edge filter: %s  kept %lu  dropped %lu  unclassified %lu  shown-in-AUTO %lu\r\n"
         "acq rotation: %ld samples (seam of the last strobed record; -1 = none)\r\n"
         "acq hdr CH1: %02X %02X %02X  CH2: %02X %02X %02X\r\n",
         (unsigned long)fpga.pc0_edges,
         (unsigned long)fpga.acq_last_latency_ms, (unsigned long)fpga.acq_polls_last, (unsigned long)fpga.acq_poll_reads,
         fpga_acq_edge_filter_get() ? "ON" : "OFF", (unsigned long)fpga.acq_edge_kept,
         (unsigned long)fpga.acq_edge_dropped, (unsigned long)fpga.acq_edge_unknown,
+        (unsigned long)fpga.acq_edge_starved,
         (long)fpga.acq_last_rot,
         fpga.acq_hdr_ch1[0], fpga.acq_hdr_ch1[1], fpga.acq_hdr_ch1[2],
         fpga.acq_hdr_ch2[0], fpga.acq_hdr_ch2[1], fpga.acq_hdr_ch2[2]
@@ -1044,6 +1049,10 @@ static void cmd_status(void)
             usb_debug_printf(" %02X", fpga.rx_frame[i]);
         usb_send_str("\r\n");
     }
+
+    usb_debug_printf("\r\n=== USB ===\r\n"
+                     "Lost OUT completions recovered: %lu\r\n",
+                     (unsigned long)usb_rx_lost_completions);
 }
 
 /* Can a byte actually leave PA2 right now?
@@ -2789,7 +2798,7 @@ static void cmd_fpga_edgefilter(const char *args)
     }
     const scope_state_t *ss = scope_state_get();
     usb_debug_printf("edge filter %s, edge %s: kept %lu dropped %lu unclassified %lu"
-                     " (AUTO starved, shown anyway %lu)\r\n",
+                     " shown-in-AUTO %lu\r\n",
                      fpga_acq_edge_filter_get() ? "ON" : "OFF",
                      trigger_edge_labels[ss->trigger.edge],
                      (unsigned long)fpga.acq_edge_kept, (unsigned long)fpga.acq_edge_dropped,
@@ -3430,8 +3439,9 @@ static void cmd_fpga_scope_freq(const char *args)
  *
  * Integer-only output (shell printf carries no %f): voltages in MICROVOLTS,
  * duty in permille, period in samples x100, frequency in mHz. A field the
- * instrument refuses (k = 0, no rate, estimator declined) prints "-" so a
- * refusal can never be confused with a measured zero. */
+ * instrument refuses (k = 0, no rate, estimator declined, or a record on an
+ * ADC rail) prints "-" so a refusal can never be confused with a measured
+ * zero; clip1/clip2 say when the rail was the reason. */
 static void cmd_fpga_scope_measure(const char *args)
 {
     uint32_t reps = 5;
@@ -3479,7 +3489,7 @@ static void cmd_fpga_scope_measure(const char *args)
 
         char vpp1[12] = "-", vrms1[12] = "-", per[12] = "-", f[16] = "-";
         char vpp2[12] = "-";
-        if (k1 > 0.0f) {
+        if (k1 > 0.0f && !m1.clipped) {
             snprintf(vpp1, sizeof vpp1, "%lu",
                      (unsigned long)((float)m1.pp_robust * k1 * 1e6f + 0.5f));
             snprintf(vrms1, sizeof vrms1, "%lu",
@@ -3495,7 +3505,7 @@ static void cmd_fpga_scope_measure(const char *args)
                 snprintf(f, sizeof f, "%lu",
                          (unsigned long)(fr.hz * 1000.0f + 0.5f));
         }
-        if (m2.valid && k2 > 0.0f)
+        if (m2.valid && k2 > 0.0f && !m2.clipped)
             snprintf(vpp2, sizeof vpp2, "%lu",
                      (unsigned long)((float)m2.pp_robust * k2 * 1e6f + 0.5f));
 
@@ -3512,12 +3522,13 @@ static void cmd_fpga_scope_measure(const char *args)
 
         usb_debug_printf("M %2lu pp1=%u ppr1=%u Vpp1_uV=%s Vrms1_uV=%s duty1_pm=%lu "
                          "per1_smp100=%s f1_mHz=%s rise1_smp100=%s fall1_smp100=%s "
-                         "pp2=%u Vpp2_uV=%s\r\n",
+                         "pp2=%u Vpp2_uV=%s clip1=%u clip2=%u\r\n",
                          (unsigned long)i, (unsigned)m1.pp,
                          (unsigned)m1.pp_robust, vpp1, vrms1,
                          (unsigned long)(m1.level_valid
                                          ? m1.duty_pct * 10.0f + 0.5f : 0.0f),
-                         per, f, rise, fall, (unsigned)m2.pp, vpp2);
+                         per, f, rise, fall, (unsigned)m2.pp, vpp2,
+                         (unsigned)m1.clipped, (unsigned)m2.clipped);
         usb_delay_ms(60);
     }
 }
@@ -3642,16 +3653,9 @@ static void cmd_fpga_scope_cal(void)
                          (unsigned)c, (unsigned long)(fs + 0.5f), lbl,
                          (t == SCOPE_TB_MEASURED) ? "measured" : "provisional");
     }
-    usb_send_str("codes not listed have no trustworthy rate, for three "
-                 "DIFFERENT reasons:\r\n"
-                 "  0x06-0x09  INCOHERENT — measured, and all four return the "
-                 "same ~1.2-1.6 kS/s\r\n"
-                 "             regardless of the code, with reads that do not "
-                 "reproduce (EXP-15).\r\n"
-                 "  0x0A-0x0C  need a faster source than ours — a statement "
-                 "about our bench,\r\n"
-                 "             not about the device.\r\n"
-                 "  the rest   never measured.\r\n"
+    usb_send_str("all codes fold-tested against a crystal-locked source (EXP-74);\r\n"
+                 "  0x00-0x03 deliver 125 MS/s here, like 0x04 (stock: 250 MS/s "
+                 "interleaved, not reproduced).\r\n"
                  "See scope_timebase.h\r\n");
 }
 
@@ -8991,6 +8995,66 @@ volatile uint32_t dbg_shell_entered;
 volatile uint32_t dbg_shell_loops;
 volatile uint32_t dbg_shell_rtt_bytes;
 
+#ifndef EMULATOR_BUILD
+/* Safety net for the receive-side hang (usb_ept_flags.h): the OUT endpoint is
+ * re-armed only by usb_vcp_get_rxdata() on this task, after the ISR sets
+ * g_rx_completed. If the hardware took a packet (RX status NAK) but its
+ * completion flag was lost, nothing ever sets g_rx_completed and the endpoint
+ * NAKs until a reset: the port takes no more bytes. That state cannot arise
+ * otherwise: this task re-arms in the same call that consumes, and the ISR sets
+ * the flag before the task can run again. Seen on two polls
+ * USB_RX_LOST_CONFIRM_MS apart, finish what the ISR would have done (the packet
+ * is still in packet memory and the host already had its ACK, so nothing is
+ * lost) and count it. */
+#define USB_RX_LOST_CONFIRM_MS  10
+
+static bool usb_rx_completion_is_lost(const cdc_struct_type *pcdc, uint32_t endpoint_register)
+{
+    bool is_rx_nak = (endpoint_register & USB_RXSTS) == USB_RX_NAK;
+    bool has_pending_completion = (endpoint_register & USB_RXTC) != 0;
+    bool is_waiting_for_task = pcdc->g_rx_completed != 0;
+    return is_rx_nak && !has_pending_completion && !is_waiting_for_task;
+}
+
+static void usb_rx_recover_lost_completion(void)
+{
+    static bool is_suspect;
+    static uint32_t suspect_tick;
+    uint8_t endpoint_number = USBD_CDC_BULK_OUT_EPT & 0x0F;
+    cdc_struct_type *pcdc = (cdc_struct_type *)usb_core_dev.class_handler->pdata;
+    uint32_t now_tick = xTaskGetTickCount();
+
+    if (!usb_rx_completion_is_lost(pcdc, USB->ept[endpoint_number])) {
+        is_suspect = false;
+        return;
+    }
+
+    if (!is_suspect) {
+        is_suspect = true;
+        suspect_tick = now_tick;
+        return;
+    }
+
+    if (now_tick - suspect_tick < pdMS_TO_TICKS(USB_RX_LOST_CONFIRM_MS)) {
+        return;
+    }
+
+    nvic_irq_disable(USBFS_L_CAN1_RX0_IRQn);
+
+    if (usb_rx_completion_is_lost(pcdc, USB->ept[endpoint_number])) {
+        usb_ept_info *ept_info = &usb_core_dev.ept_out[endpoint_number];
+        uint16_t length = USB_GET_RX_LEN(endpoint_number);
+        usb_read_packet(ept_info->trans_buf, ept_info->rx_addr, length);
+        ept_info->trans_len += length;
+        ept_info->trans_buf += length;
+        usbd_core_out_handler(&usb_core_dev, endpoint_number);
+        usb_rx_lost_completions++;
+    }
+    is_suspect = false;
+    nvic_irq_enable(USBFS_L_CAN1_RX0_IRQn, 6, 0);
+}
+#endif
+
 static void vUsbDebugTask(void *pvParameters)
 {
     (void)pvParameters;
@@ -9089,6 +9153,9 @@ static void vUsbDebugTask(void *pvParameters)
                     usb_banner_sent = true;
                 }
             } else {
+#ifndef EMULATOR_BUILD
+                usb_rx_recover_lost_completion();
+#endif
                 uint16_t rx_len = usb_vcp_get_rxdata(&usb_core_dev, rx_buf);
                 if (rx_len > 0) {
                     if (fw_loader_active()) {

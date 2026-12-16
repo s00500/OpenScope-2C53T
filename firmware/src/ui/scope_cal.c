@@ -11,43 +11,35 @@
 #include <stdio.h>
 
 /*
- * mV per ADC count at the BNC (x1), my unit, 2026-11-26.
- * Source: docs/experiments/2026-11-26-83-loopback-ch1-gain-crosstalk-and-the-
- * badge.md (CH1) and -84- (CH2): the onboard generator's DC levels through a
- * cable, 6 levels per range, slope of counts against volts; the generator's
- * volts from a self-calibrated Rigol (EXP-80, 0.7937 mV per DAC code, absolute
- * to about +-1-2 %). Railed points excluded, so range 4 rests on two levels.
- * Both channels in one session from one source, so SCOPE_CAL_SOURCE_SCALE is
- * 1.0 and still the one place to correct that source later.
+ * mV per ADC count at the BNC: the shared table, derived from two units.
+ * docs/calibration/scope_gain.md has every unit's numbers and the rule;
+ * tests/test_scope_cal.c holds the same per-unit numbers and checks each row
+ * against the rule, so a row edited on its own fails the build.
  *
- * Ranges 2-4 from EXP-89 (same day, same source and method), with the
- * offset reference at code 2048 so 0 V sat near 44 counts instead of
- * mid-scale: r2 3-4 levels, r3 7, r4 8 (EXP-83/84 got two below the rail on
- * r4). Ranges 0-1 need a finer step than GEN's 0.1 V and stay at 0.0f.
- * EXP-89 repeated r5-r9 too, within 0.0-0.5 % (CH1) and 0.3-2.0 % (CH2) of
- * the rows here, which are left as measured.
- * WITHDRAWN 2026-11-26 (EXP-89): r4 7.85 (CH1) / 7.82 (CH2), two levels each.
+ *   r0-r3  s00500's unit (2026-11-26): 7-9-level slope fits against the
+ *          2C53T's generator, its scale set by a Rigol DS1104Z after
+ *          Self-Cal (0.7937 mV per DAC code). Nobody else has these ranges.
+ *   r4-r7  the mean of s00500's unit and sparsematrix's (#95, DMM on the
+ *          same node). They agree within 2.6 % on every entry.
+ *   r8-r9  sparsematrix's unit only. s00500's fits there span 7-15 counts
+ *          and put the generator's 0 V at -55 / -71 mV, against +7..+10 mV
+ *          on every other range; they are a cross-check, not data.
  *
- * Ranges 0-2 from EXP-92 (same night): the generator at raw DAC codes
- * (`siggen dccode`, 0.79 mV steps instead of amp's 98 mV), 7-9 levels per
- * range, fit SE 0.10-0.38 %, residuals <= 0.88 counts; every range puts the
- * generator's own 0 V at +8.7..+10.0 mV against the EXP-89 zero, on both
- * channels. Range 3 was re-measured there too (3.934 / 3.918, within 0.3 %
- * of the rows here, which are kept).
- * WITHDRAWN 2026-11-26 (EXP-92): r2 1.983 (CH1) / 1.974 (CH2), 3-4 levels.
+ * Both references are absolute, so SCOPE_CAL_SOURCE_SCALE is 1.0.
  *
- * WITHDRAWN 2026-11-26: bench unit #1's rows (EXP-08, ESP32 source, x0.92
- * from a JDS6600), which these replace:
- *     CH1  14.08  21.83  42.95  88.42  279.05  352.17   (r4..r9, raw)
- *     CH2   9.49  20.96  41.71  83.79  223.71  425.00
- * Scaled by 0.92, rows 5/6 agreed with my unit within 1 %, row 7 was 3 %
- * high, and the provisional rows 4/8/9 were 25-65 % off.
+ * WITHDRAWN 2026-11-27: bench unit #1's table (2026-08-17, EXP-08), read
+ * through the 0.92 source scale it needed:
+ *     CH1 { 0, 0, 0, 0, 14.08, 21.83, 42.95, 88.42, 279.05, 352.17 }
+ *     CH2 { 0, 0, 0, 0,  9.49, 20.96, 41.71, 83.79, 223.71, 425.00 }
+ * Against the two units above its MEASURED ranges 5-7 held within 3.6 %. Its
+ * PROVISIONAL ranges were the ones off: range 4 by +66 % (CH1) / +11 % (CH2),
+ * range 8, the power-on default, by +33 % on CH1, range 9 by -16 % on CH1.
+ * Ranges 0-3 were 0.0f because in August they sat at 255 with a quiet input
+ * (EXP-11). With the offset references armed as main does now (DAC1 2048,
+ * TMR13 2544) a shorted input sits at 44-49 counts on CH1 and 101-106 on CH2
+ * on every range (s00500's EXP-89), and the four ranges measure cleanly.
  *
- * History, unchanged:
- * 0.0f means "this range produced no usable span at any drive amplitude" —
- * it is not a missing measurement, it is a measured refusal.
- *
- * WITHDRAWN 2026-08-18: the two values this table replaces, which lived as
+ * WITHDRAWN 2026-08-18: the two values that table replaced, which lived as
  * bare constants in scope_ui.c's scope_cal_volts_per_count():
  *     range 2 -> 2.882 mV/count ("20mV/div", 347 codes per volt)
  *     range 8 -> 6.494 mV/count ("2V/div",   154 codes per volt)
@@ -58,67 +50,27 @@
  * wrong — is one this project has now hit four separate times.
  */
 static const float mv_per_count[2][SCOPE_CAL_RANGE_COUNT] = {
-    /*        r0       r1       r2       r3      r4      r5      r6      r7       r8       r9 */
-    /* CH1 */ { 0.4028f, 0.7981f, 1.9872f, 3.927f, 7.866f, 20.01f, 39.79f, 78.90f, 194.87f, 404.21f },
-    /* CH2 */ { 0.3978f, 0.7928f, 1.9732f, 3.906f, 7.783f, 19.86f, 39.39f, 77.11f, 206.53f, 430.48f },
+    /*        r0       r1       r2       r3      r4     r5      r6      r7      r8      r9 */
+    /* CH1 */ { 0.4028f, 0.7981f, 1.9872f, 3.927f, 7.82f, 19.92f, 39.63f, 78.55f, 193.5f, 384.2f },
+    /* CH2 */ { 0.3978f, 0.7928f, 1.9732f, 3.906f, 7.86f, 19.92f, 39.67f, 78.15f, 196.0f, 391.1f },
 };
 
 /*
- * Confidence per range. Identical for both channels by construction: the
- * tier is a statement about how well the two channels AGREE, so it cannot
- * differ between them.
+ * Confidence per range, the same for both channels (they agree within 1.8 %
+ * on every range).
  *
- * 2026-11-26 (EXP-92, my unit):
- *   r0     MEASURED     channels within 1.3 %, 7 levels each, residuals
- *                       <= 0.39 counts (12.9 / 12.7 mV per division)
- *   r1     MEASURED     0.7 %, 8 levels each, residuals <= 0.67 counts
- *   r2     MEASURED     0.7 %, 9 levels each (before: PROVISIONAL, 3-4
- *                       levels at the generator's 0.1 V steps, EXP-89)
- * 2026-11-26 (EXP-89, my unit):
- *   r0-r1  NONE         not railed (the short reads 40-49 counts on every
- *                       range), but GEN's 0.1 V step is >100 counts here:
- *                       no gain measured (superseded by EXP-92)
- *   r2     PROVISIONAL  channels agree within 0.5 %, but 3-4 levels fit
- *                       below the rail (the range spans ~0.5 V)
- *   r3     MEASURED     0.5 %, 7 levels each, max residual 0.16-0.56 counts
- *   r4     MEASURED     1.1 %, 8 levels each, max residual 0.20-0.65 counts
- *                       (before: PROVISIONAL, two levels, EXP-83/84)
- * 2026-11-26 (EXP-83/84, my unit):
- *   r5     MEASURED     channels differ by 0.8 %, slope SE 0.3-0.5 %
- *   r6     MEASURED     1.0 %, SE 0.2-1.0 %
- *   r7     MEASURED     2.3 %, SE 0.9-1.2 %
- *   r8     PROVISIONAL  5.8 %, SE 1.7-1.9 %: the generator's 3 V spans only
- *                       ~15 counts here
- *   r9     PROVISIONAL  6.3 %, SE 2.5-3.1 %: ~7 counts of span
- * The ladder steps 2.5 / 2 / 2 / 2.5 / 2 (a 1-2-5 attenuator) and matches
- * Stlkv's unit (20 / 40 / 80 / 200 / 400, and ~8 for range 4) within 1-3 %.
+ *   r0-r3  MEASURED     ONE unit only (s00500's), 7-9-level fits, channels
+ *                       within 1.3 %: MEASURED does not imply cross-checked
+ *   r4-r7  MEASURED     two units within 2.6 %
+ *   r8-r9  PROVISIONAL  one unit at usable resolution; the label carries '~'
  *
- * Before (unit #1, EXP-08):
- *
- *   r0-r3  NONE         railed on both channels at every amplitude.
- *                       EXP-11 (2026-08-18) says more: 0/1/2 sit at 255 with
- *                       the input QUIET and after a centring pass, so they are
- *                       not sensitive rows being overdriven. Range 3 IS a
- *                       sensitive row (~5.6 mV/count, order of magnitude only)
- *                       and its defect is OFFSET, not gain — the injector hits
- *                       the bottom of its travel (DAC1 code 7, TMR13 code 3)
- *                       and still cannot pull the mean off 235-250, so the
- *                       waveform clips. Potentially fixable in firmware.
- *   r4     PROVISIONAL  channels differ by 48% (14.08 vs 9.49)
- *   r5     MEASURED     channels differ by 4.1%
- *   r6     MEASURED     channels differ by 2.9%
- *   r7     MEASURED     channels differ by 5.5%
- *   r8     PROVISIONAL  channels differ by 25%
- *   r9     PROVISIONAL  channels differ by 21%, and in the opposite direction
- *                       to r8 — CH2 reads HIGHER here and lower there, which
- *                       is not a fixed per-channel gain error and is the
- *                       clearest sign the sweep amplitudes were wrong for
- *                       these rows rather than the hardware being odd.
+ * Until 2026-11-27: r0-r3 NONE (railed, EXP-11), r4/r8/r9 PROVISIONAL
+ * (bench unit #1's channels 21-48 % apart there), r5-r7 MEASURED.
  */
 static const scope_cal_tier_t tier_by_range[SCOPE_CAL_RANGE_COUNT] = {
-    SCOPE_CAL_MEASURED,     /* 0  EXP-92 */
-    SCOPE_CAL_MEASURED,     /* 1  EXP-92 */
-    SCOPE_CAL_MEASURED,     /* 2  EXP-92 */
+    SCOPE_CAL_MEASURED,     /* 0 */
+    SCOPE_CAL_MEASURED,     /* 1 */
+    SCOPE_CAL_MEASURED,     /* 2 */
     SCOPE_CAL_MEASURED,     /* 3 */
     SCOPE_CAL_MEASURED,     /* 4 */
     SCOPE_CAL_MEASURED,     /* 5 */

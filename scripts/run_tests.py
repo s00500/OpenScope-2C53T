@@ -46,9 +46,12 @@ SUITES = (
     "test_flash_regions.py",
     "test_config_persist.py",
     "test_cal_backup.py",
+    "test_cal_page_decode.py",
+    "test_factory_iap_archive.py",
     "test_flash_switcher.py",
     "test_flash_preflight.py",
     "test_at32_dfuse_write.py",
+    "test_cdc_flash.py",
     "test_bootloader_updater.py",
     "test_bootloader_power_entry.py",
     "test_stock_dispatcher_power_handoff.py",
@@ -180,7 +183,8 @@ def main() -> int:
             print(f"   {DIM}{r.name}{RESET}  {name}\n      {YELLOW}{reason}{RESET}")
         print(
             f"\n   {DIM}Most are fixed by building first (make -C firmware/bootloader, etc.)\n"
-            f"   and providing archive/2C53T Firmware V1.2.0/.{RESET}"
+            f"   and providing archive/2C53T Firmware V1.2.0/.\n"
+            f"   Full list: CONTRIBUTING.md, \"Running the tests\".{RESET}"
         )
 
     if failed:

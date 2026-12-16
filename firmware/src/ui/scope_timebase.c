@@ -72,23 +72,60 @@
  * rate missed its own fold predictions by up to 227 bins. It is entered here
  * as 0.0f, and the reason is INCOHERENT rather than UNMEASURED.
  */
+/*
+ * REPLACED 2026-11-09 (EXP-74, docs/experiments/2026-11-09-74-stock-fast-timebase-path.md).
+ *
+ * Every code 0x00-0x14 is now fold-tested against a CRYSTAL-LOCKED source: a
+ * divider off the PlutoSky PS IO PLL (FCLK0 = 100 MHz) driven onto the JP5
+ * header, tones 50 MHz / k, so every drive frequency is known to the board
+ * crystal's ppm and nothing about it is commanded-but-unverified (the EXP-14
+ * failure mode). Per code: 3-10 tones from 0.1 fs to 2.6 fs, three records
+ * each, Hann + 16x zero-pad + parabolic peak, then fs fitted by minimising the
+ * ALIAS error over +-30 % of the candidate. Result on every code 0x04-0x14:
+ * fit equal to the round value within the grid step (1e-5 relative), worst
+ * per-tone miss 0.02 bins of 1024, read-to-read spread 0.00-0.02 bins.
+ *
+ * So the round ladder IS the measurement now. The earlier rule ("do not write
+ * the round numbers, they are expectations") was right for an uncalibrated
+ * ESP32 source; it is retired for these rows because the source is no longer
+ * the weak link. The superseded values (EXP-17/18: 49930.1, 24979.1, 12490.0,
+ * 123662.7, 4990.8, 2494.9, 1250.4, 500.2) were within 0.2 % except 0x0D (-1.07 %),
+ * which matches the quantisation limits stated for them.
+ *
+ * The fast codes were never INCOHERENT. Their records looked like it because
+ * they were read through `spi3 opread`, whose ~17.5 ms /256 burst laps a
+ * 205 us (0x08) record ~170 times (see the EXP-12 resolution note). Read
+ * through the acquisition task (the remote-protocol waveform), every fast code
+ * gives coherent, reproducible records. The ladder is the one in stock's own
+ * per-index table at 0x080465E0, times 0.4 (EXP-74 sec. 2.2).
+ *
+ * 0x00-0x03: stock treats these as 250 MS/s (single channel, the two ADC
+ * halves interleaved). On our configuration they measure 125 MS/s on CH1, the
+ * same as 0x04: the op-0x05 record carries CH2, not a second phase of CH1. The
+ * rate entered is what the hardware delivers to us, not stock's figure.
+ */
 static const float sample_rate[SCOPE_TIMEBASE_CODE_COUNT] = {
-    /* 0x00-0x05 */ 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f,  /* not measured here */
-    /* 0x06 */ 25001207.8f,   /* EXP-81, one usable tone (1.8 cycles) — provisional */
-    /* 0x07 */ 12500078.1f,   /* EXP-81, one usable tone (3.6 cycles) — provisional */
-    /* 0x08 */  5000009.5f,   /* EXP-81, 2 tones agree to 4e-4           */
-    /* 0x09 */  2500024.7f,   /* EXP-81, 2 tones agree to 9e-5           */
-    /* 0x0A */  1250006.2f,   /* EXP-81, 2 tones                         */
-    /* 0x0B */   499999.1f,   /* EXP-81, 3 tones                         */
-    /* 0x0C */   250000.8f,   /* EXP-81, 4 tones                         */
-    /* 0x0D */   125000.1f,   /* EXP-81, 4 tones                         */
-    /* 0x0E */    50000.0f,   /* EXP-81, 4 tones + 3 fold tones          */
-    /* 0x0F */    25000.0f,   /* EXP-81, 4 tones + 4 fold tones          */
-    /* 0x10 */    12500.0f,   /* EXP-81, 4 tones + 4 fold tones          */
-    /* 0x11 */     5000.0f,   /* EXP-81, 4 tones + 4 fold tones          */
-    /* 0x12 */     2500.0f,   /* EXP-81, 4 tones + 4 fold tones          */
-    /* 0x13 */     1250.0f,   /* EXP-81, 4 tones, median (records scatter) */
-    /* 0x14 */      500.0f,   /* EXP-81, 4 tones, median (records scatter) */
+    /* 0x00 */  125000000.0f,   /* EXP-74, same as 0x04 here (stock: 250M)    */
+    /* 0x01 */  125000000.0f,   /* EXP-74, ditto                              */
+    /* 0x02 */  125000000.0f,   /* EXP-74, ditto                              */
+    /* 0x03 */  125000000.0f,   /* EXP-74, ditto                              */
+    /* 0x04 */  125000000.0f,   /* EXP-74, in-band tones 12.5/25/50 MHz       */
+    /* 0x05 */   50000000.0f,   /* EXP-74 fold fit                            */
+    /* 0x06 */   25000000.0f,   /* EXP-74 fold fit                            */
+    /* 0x07 */   12500000.0f,   /* EXP-74 fold fit                            */
+    /* 0x08 */    5000000.0f,   /* EXP-74 fold fit (= Stlkv, EXP-12 note)     */
+    /* 0x09 */    2500000.0f,   /* EXP-74 fold fit                            */
+    /* 0x0A */    1250000.0f,   /* EXP-74 fold fit                            */
+    /* 0x0B */     500000.0f,   /* EXP-74 fold fit                            */
+    /* 0x0C */     250000.0f,   /* EXP-74 fold fit                            */
+    /* 0x0D */     125000.0f,   /* EXP-74 fold fit                            */
+    /* 0x0E */      50000.0f,   /* EXP-74 fold fit                            */
+    /* 0x0F */      25000.0f,   /* EXP-74 fold fit                            */
+    /* 0x10 */      12500.0f,   /* EXP-74 fold fit                            */
+    /* 0x11 */       5000.0f,   /* EXP-74 fold fit                            */
+    /* 0x12 */       2500.0f,   /* EXP-74 fold fit                            */
+    /* 0x13 */       1250.0f,   /* EXP-74 fold fit                            */
+    /* 0x14 */        500.0f,   /* EXP-74 fold fit                            */
 };
 
 /*
@@ -224,23 +261,15 @@ static const float sample_rate[SCOPE_TIMEBASE_CODE_COUNT] = {
  * a pin driven low as one thing, which cost this project weeks.
  */
 static const scope_tb_tier_t tier_by_code[SCOPE_TIMEBASE_CODE_COUNT] = {
-    SCOPE_TB_NONE, SCOPE_TB_NONE, SCOPE_TB_NONE, SCOPE_TB_NONE,
-    SCOPE_TB_NONE, SCOPE_TB_NONE,             /* 0x00-0x05 not measured     */
-    SCOPE_TB_PROVISIONAL,   /* 0x06 one usable tone                          */
-    SCOPE_TB_PROVISIONAL,   /* 0x07 one usable tone                          */
-    SCOPE_TB_MEASURED,      /* 0x08 EXP-81                                   */
-    SCOPE_TB_MEASURED,      /* 0x09 EXP-81                                   */
-    SCOPE_TB_MEASURED,      /* 0x0A EXP-81                                   */
-    SCOPE_TB_MEASURED,      /* 0x0B EXP-81                                   */
-    SCOPE_TB_MEASURED,      /* 0x0C EXP-81                                   */
-    SCOPE_TB_MEASURED,      /* 0x0D EXP-81                                   */
-    SCOPE_TB_MEASURED,      /* 0x0E EXP-81, fold-tested                      */
-    SCOPE_TB_MEASURED,      /* 0x0F EXP-81, fold-tested                      */
-    SCOPE_TB_MEASURED,      /* 0x10 EXP-81, fold-tested                      */
-    SCOPE_TB_MEASURED,      /* 0x11 EXP-81, fold-tested                      */
-    SCOPE_TB_MEASURED,      /* 0x12 EXP-81, fold-tested                      */
-    SCOPE_TB_MEASURED,      /* 0x13 EXP-81 + EXP-18                          */
-    SCOPE_TB_MEASURED,      /* 0x14 EXP-81 + EXP-18                          */
+    /* All MEASURED since EXP-74 (2026-11-09). The commentary above this table
+     * is history: what the tiers USED to be and why. EXP-74 superseded every
+     * NONE and PROVISIONAL in it. */
+    SCOPE_TB_MEASURED, SCOPE_TB_MEASURED, SCOPE_TB_MEASURED, SCOPE_TB_MEASURED,
+    SCOPE_TB_MEASURED, SCOPE_TB_MEASURED, SCOPE_TB_MEASURED, SCOPE_TB_MEASURED,
+    SCOPE_TB_MEASURED, SCOPE_TB_MEASURED, SCOPE_TB_MEASURED, SCOPE_TB_MEASURED,
+    SCOPE_TB_MEASURED, SCOPE_TB_MEASURED, SCOPE_TB_MEASURED, SCOPE_TB_MEASURED,
+    SCOPE_TB_MEASURED, SCOPE_TB_MEASURED, SCOPE_TB_MEASURED, SCOPE_TB_MEASURED,
+    SCOPE_TB_MEASURED,
 };
 
 float scope_timebase_sample_rate(uint8_t code)
@@ -305,11 +334,16 @@ void scope_timebase_label(uint8_t code, char *out, uint32_t n)
 
     /* Integer formatting throughout: the shell and the LCD both build against
      * nano.specs, which has no float printf. */
-    if (s < 1e-5f) {
-        /* Below 10 us one decimal: the fast codes are 1.28 / 2.56 / 6.4 us,
-         * which a whole-microsecond label would print as 1 / 3 / 6. */
-        const unsigned tenths_us = (unsigned)(s * 1e7f + 0.5f);
-        snprintf(out, n, "%s%u.%uus", mark, tenths_us / 10u, tenths_us % 10u);
+    /* Sub-microsecond and low-microsecond steps exist since EXP-74 (0x04 is
+     * 256 ns/div), so the microsecond range keeps significant digits. */
+    if (s < 1e-6f) {
+        snprintf(out, n, "%s%uns", mark, (unsigned)(s * 1e9f + 0.5f));
+    } else if (s < 1e-5f) {
+        const unsigned c = (unsigned)(s * 1e8f + 0.5f);
+        snprintf(out, n, "%s%u.%02uus", mark, c / 100u, c % 100u);
+    } else if (s < 1e-4f) {
+        const unsigned d = (unsigned)(s * 1e7f + 0.5f);
+        snprintf(out, n, "%s%u.%uus", mark, d / 10u, d % 10u);
     } else if (s < 1e-3f) {
         snprintf(out, n, "%s%uus", mark, (unsigned)(s * 1e6f + 0.5f));
     } else if (s < 1.0f) {

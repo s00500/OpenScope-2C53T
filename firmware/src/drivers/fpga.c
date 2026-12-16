@@ -2593,6 +2593,10 @@ static void fpga_usart_rx_task(void *pv)
          * frame family/range rules, and keep H2/MISO counts in status/trace for
          * the still-unresolved calibration/frontend investigation.
          */
+        /* The SoC woke for this transition and echoed the selector word:
+         * its frames belong to the commanded function. */
+        meter_data_set_function_confirmed(fpga.meter_soc_wake_ms != 0xFFFFu &&
+                                          fpga.meter_selector_confirmed != 0U);
         meter_data_process_frame(event.frame, parse_submode);
 
         /*
@@ -4194,9 +4198,11 @@ static void fpga_warmtest_acq_task(void *pv)
              * free-running buffer so a quiet or off-level input still moves. */
         }
         /* Edge filter (2026-09-22). A strobed record whose trigger crossing
-         * runs the wrong way is handled exactly like a read that found the
-         * roll: NORMAL/SINGLE keep holding (SINGLE is not consumed), AUTO
-         * keeps its fallback budget. Classified on CH1, where reg 0x08's
+         * runs the wrong way is handled like a read that found the roll:
+         * NORMAL/SINGLE keep holding (SINGLE is not consumed). AUTO shows it,
+         * as free-run, once nothing has been committed for a whole budget
+         * (trig_edge_show_wrong_edge, 2026-11-27: AUTO froze when every
+         * record was the other edge). Classified on CH1, where reg 0x08's
          * level was measured. UNKNOWN (seam not recoverable -- typically a
          * fast periodic signal, whose display the soft trigger already
          * aligns to the chosen edge) is committed unfiltered and counted. */
@@ -4212,23 +4218,19 @@ static void fpga_warmtest_acq_task(void *pv)
             if (ec == TRIG_EDGE_CLASS_UNKNOWN) {
                 fpga.acq_edge_unknown++;
             } else if ((ec == TRIG_EDGE_CLASS_RISING) != want_rising) {
-                fpga.acq_edge_dropped++;
-                /* AUTO always shows something (2026-11-26). The fallback
-                 * budget runs from the last HANDOVER (EXP-72), so while the
-                 * FPGA keeps triggering and the filter drops every record,
-                 * it never expired and AUTO froze: my unit, CH1 off, a 1 kHz
-                 * sine on CH2 at 0x08, the level inside it: PC0 +16 and
-                 * dropped +16 in 2 s, 0 commits. (EXP-91: CH1 is irrelevant;
-                 * our generator at a round frequency locks the FPGA onto one
-                 * edge, and a 0x08 record holds only that one.) In AUTO, once nothing has
-                 * been committed for a whole budget, a dropped record is
-                 * shown unfiltered (the soft trigger still aligns the
-                 * display to the chosen edge). NORMAL/SINGLE keep holding. */
-                const bool starved = auto_mode &&
-                    (int32_t)(last_read_tick - last_commit_tick) >= (int32_t)fpga_acq_auto_wait_get();
-                if (!starved)
+                if (!trig_edge_show_wrong_edge(auto_mode,
+                                               (int32_t)(last_read_tick - last_commit_tick),
+                                               fpga_acq_auto_wait_get())) {
+                    fpga.acq_edge_dropped++;
                     continue;
+                }
+                /* Shown, and committed as free-run like the budget's own
+                 * fallback above: it is not a record of the chosen edge, so
+                 * no un-rotation (no hardware anchor), the mask does not
+                 * judge it as triggered, and the latency stays the last
+                 * real handover's. Counted here only, not in dropped. */
                 fpga.acq_edge_starved++;
+                triggered = false;
             } else {
                 fpga.acq_edge_kept++;
             }

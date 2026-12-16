@@ -39,8 +39,9 @@ because the emulator image uses its own flags and linker script.
 
 ## Setup (once)
 
-1. **Renode**: install it to `/Applications/Renode.app` (macOS; steps and
-   version in [renode/README.md](renode/README.md)), or set `RENODE`.
+1. **Renode** 1.17 (checked with 1.17.1): install it to
+   `/Applications/Renode.app` (macOS; steps in
+   [renode/README.md](renode/README.md)), or set `RENODE`.
 2. **SDL3** for the viewer: `brew install sdl3` (3.2 or later).
 3. **ARM toolchain**, as for the hardware builds:
    `brew install --cask gcc-arm-embedded`.

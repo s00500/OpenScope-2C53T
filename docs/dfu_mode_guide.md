@@ -184,7 +184,17 @@ The `dfu-util` + `make flash-all` path above is what I use and test on macOS. Us
 
 ### Stock USB update channel — no case opening (macOS / Linux / Windows)
 
-Separate from the ROM DFU path above: the device's **stock bootloader** also accepts firmware over USB-C with the case closed. Hold **MENU + tap Power** to enter upgrade mode (LCD shows "firmware upgrade") — the device mounts a FAT12 drive named `IAP`. This is the first-flash route for `guest` images (README Path A); run the `caldump` image first.
+Separate from the ROM DFU path above: the device's **stock bootloader** also accepts firmware over USB-C with the case closed. To put the device in upgrade mode:
+
+1. Disconnect the USB cable.
+2. Hold **MENU** and tap **Power**. The LCD shows "firmware upgrade".
+3. Connect the USB cable. The device shows a FAT12 drive named `IAP`.
+
+If you connect the USB cable before you tap **Power**, the device does not start upgrade mode.
+
+This is the first-flash route for `guest` images (README Path A); run the `caldump` image first.
+
+> **If a tap is not enough:** hold MENU, then press **and hold** Power until `Firmware upgrade` is on the screen, and only then release Power. The factory bootloader samples MENU once at start-up, latches the power rail only after it has drawn that text, and does not start USB until Power is released, so the `IAP` drive cannot appear while the key is still down. Pressing Power again in upgrade mode switches the unit off. On one stock V1.2.0 unit this sequence (cable plugged in after releasing Power) worked where MENU + a short tap with the cable attached did not. This is read from the archived bootloader image, not bench-measured: see [`factory_iap_bootloader_usb_update_path_2026-11-20.md`](../reverse_engineering/analysis_v120/factory_iap_bootloader_usb_update_path_2026-11-20.md).
 
 > **If MENU + Power does nothing** (for example the app slot is half-written and the screen stays dark): keep USB attached, **hold MENU and press the pinhole reset**, and keep holding MENU for a few seconds. The bootloader checks MENU at reset, and on bench unit #1 this reached the `IAP` drive when MENU + Power from off did not (EXP-57, 2026-09-22). A half-written app slot like this is what the USB-staged `fwapply` installer leaves behind when it hangs: the v0.4.0 release build calls a flash-resident `memset` from a page it has just erased ([#42](https://github.com/DavidClawson/OpenScope-2C53T/issues/42); fixed from v0.4.1 by #45). Use the `IAP` drive, not USB staging, for a first flash. This is the channel for restoring the original FNIRSI firmware, or flashing an image without the HID bootloader.
 
@@ -203,18 +213,16 @@ The stock device has **three** firmware layers, and which ones you have determin
 | Address | Layer | Notes |
 |---------|-------|-------|
 | (MCU silicon) | ROM DFU bootloader | Mask ROM, unerasable — BOOT0 + reset always reaches it |
-| `0x08000000` | **Factory IAP bootloader** (28 KB) | Implements the MENU+Power `IAP` upgrade disk. **Not part of any `.bin` you can download** — it only ships pre-installed |
+| `0x08000000` | **Factory IAP bootloader** (24 KB, then the 4 KB settings page) | Implements the MENU+Power `IAP` upgrade disk. **Not part of any `.bin` you can download** — it only ships pre-installed |
 | `0x08007000` | Stock application | The `APP_2C53T_V*.bin` you can download from FNIRSI |
 
-The 28 KB at `0x08000000` is two different things. `0x0000`–`0x5FFF` (24 KB) is the IAP code, identical on every unit checked. `0x6000`–`0x6FFF` (4 KB) is the stock settings and calibration page, which is **per unit**. The archive below spans both.
+The 28 KB at `0x08000000` is two different things. `0x0000`–`0x5FFF` (24 KB) is the IAP code, identical on every unit checked. `0x6000`–`0x6FFF` (4 KB) is the stock settings and calibration page, which is **per unit**. The archive below holds only the IAP code.
 
 If you flashed an alternative bootloader (e.g. an older OpenScope HID bootloader, or a community switcher branch) directly to `0x08000000`, you **overwrote the factory IAP bootloader** and MENU+Power no longer mounts the `IAP` disk. Flashing the stock app to both `0x08000000` and `0x08007000` will boot, but it does **not** restore the upgrade disk — those are app fragments, not the IAP bootloader.
 
-To fully restore factory state you need the factory IAP bootloader image. We've archived a dump from a V1.4 unit at [`archive/factory_iap_bootloader_2C53T.bin`](../archive/factory_iap_bootloader_2C53T.bin) (28,672 bytes, sha256 `0c9ec7d6…`).
+To fully restore factory state you need the factory IAP bootloader image. We've archived a dump from a V1.4 unit at [`archive/factory_iap_bootloader_2C53T.bin`](../archive/factory_iap_bootloader_2C53T.bin) (24,576 bytes = `0x6000`, `0x08000000`–`0x08005FFF`, sha256 `7a6201ee16ce155675f1d235e468edfdce7a736318f2591d54a221d4ad06566b`). It is byte-identical to the same range of a never-flashed V1.4 unit. It ends on a flash-page boundary (`0512*002Kg` in the `dfu-util -l` line above: 2 KB pages), and `dfu-util` erases only the pages the file covers, so step 1 cannot write the calibration page at `0x08006000`.
 
-> **Warning: that file carries unit #1's calibration page ([#38](https://github.com/DavidClawson/OpenScope-2C53T/issues/38)).** Its 28,672 bytes are `0x08000000`–`0x08006FFF`. Bytes `0x0000`–`0x5FFF` are the IAP code, byte-identical to a dump of a pristine V1.4 unit. Bytes `0x6000`–`0x6FFF` are bench unit #1's settings and calibration page, byte-identical to [`archive/factory_cal/unit1_mcu_settings_page_0x08006000.bin`](../archive/factory_cal/unit1_mcu_settings_page_0x08006000.bin). Step 1 below writes the whole file, so it **replaces your unit's calibration with unit #1's**. Nothing reports it; readings are just off by the difference between the two units (127 of 256 calibration bytes differ between a pristine V1.4 and unit #1, [#28](https://github.com/DavidClawson/OpenScope-2C53T/issues/28)). Restore your own page afterwards (step 3). If you never dumped it, there is no copy of yours: the unit keeps unit #1's values.
->
-> **Proposed fix (#38, option 1; not done yet):** keep the archive trimmed to `0x6000` bytes (24,576 B, with its own sha256), so step 1 cannot write a calibration page at all. Nothing is lost: the page already lives in the `archive/factory_cal/` file above. The note in `archive/factory_cal/README.md` against truncating the bootloader archive predates that extraction and has to be updated in the same change. Until the archive is trimmed, treat step 3 as part of the recipe.
+> **If you ran step 1 with the earlier 28,672-byte file** (sha256 `0c9ec7d6…`, trimmed in [#38](https://github.com/DavidClawson/OpenScope-2C53T/issues/38)): that file also covered `0x08006000`–`0x08006FFF` with bench unit #1's settings and calibration page, so it **replaced your unit's calibration with unit #1's**. Nothing reports it; readings are just off by the difference between the two units (127 of 256 calibration bytes differ between a pristine V1.4 and unit #1, [#28](https://github.com/DavidClawson/OpenScope-2C53T/issues/28)). Write your own page back with step 3. If you never dumped it, there is no copy of yours: the unit keeps unit #1's values. Unit #1's page is kept on its own at [`archive/factory_cal/unit1_mcu_settings_page_0x08006000.bin`](../archive/factory_cal/unit1_mcu_settings_page_0x08006000.bin).
 
 Restore over ROM DFU (open case, BOOT0 + pinhole reset — see top of this guide):
 
@@ -229,14 +237,17 @@ dfu-util -a 0 -d 2e3c:df11 -s 0x08000000 -D archive/factory_iap_bootloader_2C53T
 dfu-util -a 0 -d 2e3c:df11 -s 0x08007000 \
   -D "archive/2C53T Firmware V1.2.0/APP_2C53T_V1.2.0_251015.bin"
 
-# 3. YOUR calibration page → 0x08006000 (overwrites unit #1's page from step 1)
+# 3. YOUR calibration page → 0x08006000, if you have the dump. Steps 1 and 2 leave
+#    that page as it is: your own page if nothing wrote it, erased after a mass
+#    erase (stock then falls back to its compiled-in defaults), unit #1's if you
+#    ran the old 28,672-byte file. Writing your own dump back is right in every case.
 #    <your-caldump.bin> = the 4096-byte dump you took before your first flash
 dfu-util -a 0 -d 2e3c:df11 -s 0x08006000 -D <your-caldump.bin>
 
 # Remove BOOT0 jumper, pinhole reset → boots bone-stock; MENU+Power mounts IAP again.
 ```
 
-This was tested end-to-end on a unit whose factory bootloader had been erased months earlier: it boots stock V1.2.0, shows a live trace, and MENU+Power restores the `IAP` upgrade disk. If the device drops off DFU mid-write, **hold the POWER button during the flash** (PC9 isn't asserted in ROM DFU on some units) and retry.
+This was tested end-to-end on a unit whose factory bootloader had been erased months earlier: it boots stock V1.2.0, shows a live trace, and MENU+Power restores the `IAP` upgrade disk. That run used the earlier 28,672-byte file; the trimmed file writes the same first 24 KB and has not been re-run on hardware. If the device drops off DFU mid-write, **hold the POWER button during the flash** (PC9 isn't asserted in ROM DFU on some units) and retry.
 
 > The factory IAP bootloader is FNIRSI's proprietary code, archived here solely for device recovery. If FNIRSI requests removal, we'll comply.
 

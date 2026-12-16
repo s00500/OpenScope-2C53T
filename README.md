@@ -56,7 +56,7 @@ python3 ../scripts/iap_flash.py     # MENU + tap Power → upgrade mode → dete
 
 Three caveats, stated plainly:
 
-- The **multimeter in this image reads DC Voltage only**, alongside the scope (EXP-23). It runs the meter chip's own auto mode. The fix for the other functions — [@Stlkv](https://github.com/Stlkv)'s corrected command header and display decoder ([#33](https://github.com/DavidClawson/OpenScope-2C53T/pull/33), [#35](https://github.com/DavidClawson/OpenScope-2C53T/pull/35)) — builds as `guest-coldtrace-meter`, tested on his unit, and becomes the default once validated on ours.
+- The **multimeter in `guest-coldtrace` reads DC Voltage only**, alongside the scope (EXP-23), using the meter chip's own auto mode. For every meter function, build or download **`guest-coldtrace-meter`**: it carries [@Stlkv](https://github.com/Stlkv)'s command header and display decoder ([#33](https://github.com/DavidClawson/OpenScope-2C53T/pull/33), [#35](https://github.com/DavidClawson/OpenScope-2C53T/pull/35)) and, as of v0.5.0, reads DC/AC volts, resistance into megohms, continuity and diode within 0.35% of a reference DMM on bench unit #1.
 - v0.4.0 has run on **three units across both known board revisions**: bench unit #1 and [@mquerostudio](https://github.com/mquerostudio)'s unit #3 (both V1.4), and [@saulvalenzuela23](https://github.com/saulvalenzuela23)'s early unlabelled board ([#37](https://github.com/DavidClawson/OpenScope-2C53T/issues/37)). Bench unit #2 is [@Stlkv](https://github.com/Stlkv)'s V1.4, which ran development builds.
 - **It is not the default `make guest` boot path yet.** Folding it in is on the roadmap.
 
@@ -69,6 +69,9 @@ The short version; see [Feature maturity](#feature-maturity) below for how far e
 - **Triggering from the buttons**: AUTO/NORMAL/SINGLE, level, Rising/Falling, and horizontal position with pre-trigger capture (v0.4.0)
 - **FFT and waterfall on the live capture**
 - **Waveform pass/fail masks** — teach from good captures, judge every later one, stop on a failure (v0.4.1)
+- **Live measurement badges** (about 4 updates a second), **STOP that holds the trace**, and a scope that no longer freezes on clipped, flat or wrong-edge inputs (v0.5.0)
+- **A meter you drive with softkeys**: Big, Limits, Graph, Stats and Fuse views, Hold and Relative; every function in `guest-coldtrace-meter`, checked against a reference DMM (v0.5.0)
+- **Charge screen on USB and stock-like power-off**, and **Startup on Boot** honoured (v0.5.0)
 - 4 navigable UI modes: oscilloscope, multimeter, signal generator, settings
 - 4 color themes, variable-width bitmap fonts at 4 sizes
 - FreeRTOS with display + input tasks; 15/15 button matrix at 500 Hz
@@ -101,24 +104,25 @@ reviewable promotion-ladder spec per feature.
 | Cold-boot FPGA configuration | **S2** | Bit-banged SSPI only. The same bytes through the SPI3 peripheral are still silently discarded. |
 | Live capture, CH1 | **S2** | Reproducible across power cycles on bench unit #1; v0.4.0 also captures live on unit #3 (V1.4) and on the unlabelled early board. |
 | Live capture, CH2 | **S2** | Armed at boot in `guest-coldtrace` (EXP-38): a fresh boot reads CH2's own tone beside CH1's, no shell command. The CH2 attenuator ladder has not been re-measured since arming. |
-| Vertical scale (volts/div) | **S3** | Ranges 5/6/7 measured and cross-validated four ways; 4/8/9 provisional and marked `~`; 0–3 rail and return `0.0`, with callers falling back to ADC counts. **Absolute scale is unverified** — every gain traces to an amplitude commanded from an unchecked source. One constant fixes it when a trusted source arrives. |
-| Horizontal scale (time/div) | **S3** | 8 of 21 timebase codes measured; the rest show `--` rather than a guess. The UI button reaches the FPGA as of 2026-08-19 — before that it moved a label and nothing else. |
+| Vertical scale (volts/div) | **S3** | One table from two units (#112, v0.5.0): ranges 4–7 measured on both, 0–3 on one, 8–9 provisional and marked `~`. Checked against a DMM on bench unit #1 (2026-12-08): ranges 6–9, both channels, within 2.4% and linear. |
+| Horizontal scale (time/div) | **S3** | All 21 timebase codes measured and fold-tested against a crystal-locked source (#75, v0.5.0). On bench unit #1, `fpga scope freq` reads a JDS6600 within 0.09% from 500 Hz to 500 kHz. The UI button reaches the FPGA as of 2026-08-19 — before that it moved a label and nothing else. |
 | Freq badge | **S3** | Spectral, with a held-out fixture and a bin-stratified assertion. Refuses on torn records instead of guessing; answers ~87% of bench captures and has never been wrong on them. |
 | Vpp / Vrms / Period badges | **S2** | Bench-validated against a commanded sine, 3 ranges × 2 codes (EXP-19, 2026-08-20): Vrms within 3.8%, frequency-derived Period within 0.2%, Vpp within 7% with a small residual positive bias (peak detection reads high on a noisy record even after percentile trimming — Vrms is the number to trust). Same-source circularity means this is pipeline+linearity, not absolute volts. Duty passed its host battery but has not faced a commanded duty cycle yet. |
 | Trigger level | **S2** | Digital, SPI3 register `0x08`. The comparator fires at code − 28 on ranges 5 and 7 alike (EXP-56). Set from the device: **MOVE** hands **UP/DOWN** to the level, and the marker sits where the hardware fires (bench-checked on unit #1). |
 | Trigger modes, edge, position | **S2** | AUTO / NORMAL / SINGLE, Rising / Falling (a firmware filter — the FPGA fires on both edges, EXP-55), and horizontal position (**MOVE** twice, **LEFT/RIGHT**; trigger at mid-screen by default). Captures are time-ordered with the trigger in the middle. Guarded by `scripts/exp22_stability.py --trigger-only`, 21 scenarios with negative controls. |
 | Settings persistence | **S2** | Commissioned on hardware 2026-08-20: first record ever written to the W25Q, then restored — and pushed into the FPGA — across three consecutive power cycles. Until that day every write was refused by a build-time interlock (`SETTINGS_PERSIST_WRITES=0`) no bench build had ever enabled, so this row previously said "real" while zero records existed — the matrix's first *over*statement. **Documented gap** (still true): a change carries only if a later button press or an orderly power-off follows it. |
-| Multimeter | **S1** | In `guest-coldtrace` (the release image) the meter runs its own auto mode and reads **DC volts** alongside the scope; other functions do nothing yet. The command-header fix and the display decoder (@Stlkv, #33/#35) drive all functions in `guest-coldtrace-meter`, tested on a second unit, not yet on ours. |
-| Signal generator | **S1** | Reachable; output has never been characterised against an instrument. |
+| Multimeter | **S3** | `guest-coldtrace-meter` drives every function. On bench unit #1 against a reference DMM (2026-12-15): DCV +0.1%, ACV within 0.35% at 20 Hz–1 kHz, 3 MΩ within 0.03%, continuity at stock speed. The host test suite replays the decoder against 188 frames with stock's own readings (#125). `guest-coldtrace` reads DC volts only. |
+| Signal generator | **S1** | Reachable; under OpenScope the output has never been characterised against an instrument. Under stock V1.2.0 one unit's has, against a Brymen BM869s (#122): 52 Ω of output impedance, 1.0527 V RMS for the 3.0 V sine, a 1 Hz setting that plays 2.2 Hz — [reference measurements](docs/reference/stock_v120_measurements.md#signal-generator). |
 | Screenshot capture (BMP) | **S0** | **Corrected 2026-10-03 — this row said S1, "has a call site and writes to flash"; neither was true.** `src/util/screenshot.c` has no caller and nothing writes the stock FAT volume. SAVE printed `SAVED #n` and saved nothing; it now says `SAVE: not in this build`. Screenshots work over USB: `scripts/screenshot.py` (CRC-verified, needs a held screen). |
 | Rendering path | **S3** | Flicker-free column compositor with a redraw gate. Display stability is bench-measured through the real render path (EXP-22, 2026-09-03): both channels driven, amplitude/frequency/phase varied, 11/11 scenarios lock to ≤1 px, with an on-hardware negative control that correctly fails. The scope trace **autoscales** to fill the band, so the vertical graticule does not currently mean the volts/div the status bar prints — that is the remaining S4 item. |
 | FFT spectrum + waterfall | **S2** | Analyses the live capture (2026-09-22): peak bins exact at three measured timebases, header in Hz on measured codes and refused elsewhere, labels legible on the screen. Whole-record input is time-ordered since v0.4.0. |
 | Math channels | **S0** | Fed a hardcoded sine LUT and square wave. |
-| Bode plot | **S0** | A generated demo response of a first-order low-pass. |
+| Bode plot | **S0** | A generated demo response of a first-order low-pass. Two real ones to check it against when it measures, taken on one unit under stock V1.2.0 with the parts' values by a bench meter (#122): [reference measurements](docs/reference/stock_v120_measurements.md#two-rc-low-passes). |
 | Protocol decoders (UART/SPI/I2C/CAN/K-Line) | **S0** | No call sites. |
 | Auto-measurements engine (`measurement_compute`) | **S0** | Still has no caller — superseded by `scope_measure.c`, which drives the badges above. Its one unique quantity (rise/fall time) is unwired; the rest is scheduled for deletion (see the spec). |
 | Waveform pass/fail (mask) | **S3** | Taught from N captures, aligned on the hardware trigger, refuses records it cannot compare. On unit #1 (EXP-69, twice): 0 false fails in ~40 records; +30% amplitude and +5% frequency failed every record; a trigger-level change was refused rather than scored; stop-on-fail holds the failing capture with its failing columns in red. From the buttons: **AUTO** teaches / clears, **MOVE** → *Mask* sets tolerances and stop-on-fail, **OK** resumes after a held failure; bounds are drawn on the trace. Guarded by `scripts/bench_regression.py` ([spec](docs/specs/scope/mask-pass-fail.md)). |
-| XY / roll / trend | **S0** | No call sites. |
+| X-Y display | **S1** | Reachable in the scope (PRM); leaving it restores both offset references (#116, bench-checked). Not characterised. |
+| Roll / trend | **S0** | No call sites. |
 | `modules/` | **S0** | 17 guided-procedure files across four trades, with a provisional schema ([`modules/README.md`](modules/README.md)) — but no loader: nothing in the firmware reads them. |
 
 ### Sharp edges — read before trusting the screen
@@ -162,10 +166,17 @@ Two kinds of backup, and only one of them restores:
 
 Steps, before you flash anything else:
 
-1. Enter upgrade mode: **MENU + tap Power**. The unit mounts a drive named `IAP`.
-2. Flash the release asset `openscope-2c53t-v0.4.1-caldump.bin` (or the v0.4.0 one; they read the page identically) (`python3 scripts/iap_flash.py flash <path>`, or drag it onto the `IAP` drive on Windows). It is read-only: it writes nothing, it only reports the page.
+1. Put the unit in upgrade mode:
+   1. Disconnect the USB cable.
+   2. Hold **MENU** and tap **Power**.
+   3. Connect the USB cable. The unit shows a drive named `IAP`.
+2. Flash the release asset `openscope-2c53t-v0.5.0-caldump.bin` (or any earlier release's; they all read the page identically) (`python3 scripts/iap_flash.py flash <path>`, or drag it onto the `IAP` drive on Windows). It is read-only: it writes nothing, it only reports the page.
 3. The unit reboots into it. Photograph the screen and write down the CRC32. If you can run PR #41's `caldump` and `mem read 0x08006000 1024`, save the 4096 bytes too — that is the copy you can restore from.
-4. Re-enter upgrade mode and flash the scope image.
+4. Re-enter upgrade mode and flash the scope image. The caldump image shows its pages in a loop and does not read the buttons. **Power** does not turn it off. To start upgrade mode from caldump:
+   1. Disconnect the USB cable.
+   2. Hold **MENU**.
+   3. Push the pinhole reset. Hold **MENU** for 2–3 seconds more.
+   4. Connect the USB cable. The unit shows a drive named `IAP`.
 
 To put your own page back later, enter ROM DFU (open case, BOOT0 + pinhole reset; see the [DFU Mode Guide](docs/dfu_mode_guide.md)) and run:
 
@@ -173,7 +184,7 @@ To put your own page back later, enter ROM DFU (open case, BOOT0 + pinhole reset
 dfu-util -a 0 -d 2e3c:df11 -s 0x08006000 -D <your-caldump.bin>
 ```
 
-where `<your-caldump.bin>` is the 4096-byte file from step 3. The recovery recipe in the DFU guide needs this step: the archived factory bootloader carries unit #1's page and overwrites yours ([#38](https://github.com/DavidClawson/OpenScope-2C53T/issues/38)).
+where `<your-caldump.bin>` is the 4096-byte file from step 3. The archived factory bootloader used by the DFU guide's recovery recipe stops at `0x08005FFF` and no longer touches this page; until [#38](https://github.com/DavidClawson/OpenScope-2C53T/issues/38) it was 28,672 bytes and wrote unit #1's page over yours, so if you ran that recipe before, run this command.
 
 ### Prerequisites
 
@@ -220,7 +231,7 @@ There are two ways in. They differ in whether you open the case and in what happ
 
 #### Path A: a guest image through the factory IAP (default; case closed; nothing erased)
 
-`make guest-coldtrace` and the release's `*-coldtrace.bin` link at `0x08007000` and run under FNIRSI's own bootloader. Hold **MENU + tap Power**, the unit mounts the `IAP` drive, and `scripts/iap_flash.py` writes the image ([Restoring Stock or Flashing via USB-C](#restoring-stock-or-flashing-via-usb-c-macos--linux)). The factory bootloader is never touched, so MENU + Power keeps working, and no step on this path can wipe it.
+`make guest-coldtrace` and the release's `*-coldtrace.bin` link at `0x08007000` and run under FNIRSI's own bootloader. Disconnect the USB cable. Hold **MENU** and tap **Power**. Then connect the USB cable. The unit shows the `IAP` drive, and `scripts/iap_flash.py` writes the image ([Restoring Stock or Flashing via USB-C](#restoring-stock-or-flashing-via-usb-c-macos--linux)). The factory bootloader is never touched, so MENU + Power keeps working, and no step on this path can wipe it.
 
 **You do not need ROM DFU if the unit has ever run FNIRSI's firmware.** The stock app sets EOPB0 = `0xFE` (224 KB SRAM) itself on its first boot (disassembly: [`stock_iap_bootloader.md`](reverse_engineering/analysis_v120/stock_iap_bootloader.md) §5A, guard at `0x1FFFF810`), and it cannot run in 96 KB mode: its initial stack pointer is `0x20036F90`. A unit that has ever booted stock therefore already has the byte. Checked on a pristine V1.4 (unit #3): the v0.4.0 `caldump` and `coldtrace` images booted through the IAP drive with no DFU step.
 
@@ -283,7 +294,13 @@ gesture.
 
 ### Restoring Stock or Flashing via USB-C (macOS & Linux)
 
-The device's **stock bootloader** also accepts firmware over USB-C — handy for restoring the original FNIRSI firmware or flashing without the HID bootloader. Hold **MENU + tap Power** to enter upgrade mode (the LCD shows "firmware upgrade"); the device mounts a FAT12 volume named `IAP`.
+The device's **stock bootloader** also accepts firmware over USB-C — handy for restoring the original FNIRSI firmware or flashing without the HID bootloader. To put the device in upgrade mode:
+
+1. Disconnect the USB cable.
+2. Hold **MENU** and tap **Power**. The LCD shows "firmware upgrade".
+3. Connect the USB cable. The device shows a FAT12 volume named `IAP`.
+
+If you connect the USB cable before you tap **Power**, the device does not start upgrade mode.
 
 > **macOS users:** do **not** drag-drop the `.bin` in Finder — macOS's FAT driver corrupts the write (the volume uses 2048-byte sectors and Finder adds AppleDouble `._` junk the bootloader misreads as firmware). Use the bundled flasher, which writes the device correctly:
 
@@ -296,7 +313,7 @@ It auto-detects the device and available images, verifies the stock firmware by 
 
 **Windows** users can skip the tool — drag-drop the `.bin` onto the `IAP` drive (the official FNIRSI method; Windows' FAT driver handles the volume cleanly).
 
-If the factory bootloader itself is gone (MENU + Power no longer mounts `IAP`), the way back is the [full factory restore](docs/dfu_mode_guide.md#full-factory-restore-recover-menupower-upgrade-mode). Read its calibration warning first ([#38](https://github.com/DavidClawson/OpenScope-2C53T/issues/38)).
+If the factory bootloader itself is gone (MENU + Power no longer mounts `IAP`), the way back is the [full factory restore](docs/dfu_mode_guide.md#full-factory-restore-recover-menupower-upgrade-mode). If you ran it before [#38](https://github.com/DavidClawson/OpenScope-2C53T/issues/38), when the archive was 28,672 bytes, it wrote unit #1's calibration over yours: put your own page back with its step 3.
 
 ### Build
 
@@ -340,6 +357,8 @@ reverse_engineering/    Hardware analysis and protocol documentation
   ARCHITECTURE.md       System overview (start here for RE)
   HARDWARE_PINOUT.md    Complete MCU pin assignments
   FPGA_PROTOCOL_COMPLETE.md   Full FPGA command/data specification
+  fpga-bitstream/       FPGA-internal bitstream RE: decoded stock image
+                        (clock tree, receiver FSM, BSRAM map, custom plan)
   COVERAGE.md           309 functions mapped from stock firmware
   analysis_v120/        Detailed V1.2.0 analysis artifacts
 
@@ -355,6 +374,7 @@ Start with the [Documentation Index](docs/README.md). Key documents:
 
 - [Architecture Overview](reverse_engineering/ARCHITECTURE.md) — How the hardware works
 - [FPGA Protocol](reverse_engineering/FPGA_PROTOCOL_COMPLETE.md) — ADC sampling and command interface
+- [FPGA Bitstream RE](reverse_engineering/fpga-bitstream/README.md) — The stock bitstream decoded from the inside: clock tree, receiver FSM, BSRAM architecture, custom-bitstream plan
 - [Hardware Pinout](reverse_engineering/HARDWARE_PINOUT.md) — Every MCU pin mapped
 - [Roadmap](docs/roadmap.md) — What's done, what's next, future plans
 - [Devlog](docs/devlog/) — Dated notes on what we tried, including the wrong turns
@@ -362,6 +382,8 @@ Start with the [Documentation Index](docs/README.md). Key documents:
 ## Reverse Engineering
 
 The stock firmware was reverse-engineered using [Ghidra](https://ghidra-sre.org/). We've identified and named 309 functions, mapped all ~40 FPGA commands, fully documented the ADC data format, and traced every hardware pin. About 98% of the stock firmware is now understood.
+
+The FPGA side is decoded too. The stock GW1N-UV2 bitstream itself — the image the MCU streams over SPI3 at every boot — has been reverse-engineered from the binary with an open apicula-based toolchain (GW1N-2 support built for this project) and the vendor Gowin Education toolchain used as an oracle: the SPI receiver FSM (edge-verified in sim), the clock tree, the BSRAM capture/readout architecture, and the stock design's PLL configuration — which first appeared absent, then turned out to live on an adjacent zero-bel tile our decoder wasn't consulting ([the story](docs/devlog/2026-12-10-one-tile-down.md)). Full record, tools, and the custom-bitstream plan: [`reverse_engineering/fpga-bitstream/`](reverse_engineering/fpga-bitstream/README.md) · [devlog](docs/devlog/2026-12-09-the-pll-was-never-configured.md) · [devlog part two](docs/devlog/2026-12-10-one-tile-down.md).
 
 No FNIRSI source code is distributed in this repository. See [reverse_engineering/README.md](reverse_engineering/README.md) for methodology and legal basis.
 
@@ -386,6 +408,15 @@ The old ask here said netlist analysis showed **no sample-rate register in the F
 
 ### 3b. A calibrated signal source — the highest-value ask now
 Every vertical gain in this firmware traces to an amplitude *commanded* from a bench generator that has never been checked against a reference, and we found out the hard way that the same generator was delivering 0.825× its commanded **frequency**. The relative numbers are cross-validated and solid; the absolute scale is one unknown constant. If you have a 2C53T and a calibrated source, a handful of known amplitudes at known frequencies would close it — `python3 scripts/verify_scope_cal.py` exists to consume exactly that.
+
+### 3c. The FPGA hood is open — five asks, most needing a probe
+The stock bitstream is now decoded (see [fpga-bitstream RE](reverse_engineering/fpga-bitstream/README.md)), including its PLL configuration — found, after a plot-twist, on a tile our decoder wasn't originally looking at ([devlog part two](docs/devlog/2026-12-10-one-tile-down.md)) — and now reproducible bit-exact through the open toolchain ([part three](docs/devlog/2026-12-10-the-bus-that-wasnt-ours.md)). Four open threads:
+1. **Measure the ADC-clock forwarder** — one logic-analyzer/Saleae channel on the clock the FPGA forwards to the ADC (left edge, near the 25 MHz oscillator site). The stock PLL config is decoded at fuse level and the candidate rates are computed: **{50, 62.5, 125} MHz**, each outcome discriminating between the remaining encoding hypotheses — read the [bench prediction sheet](reverse_engineering/fpga-bitstream/docs/11-bench-prediction-sheet.md) before you probe; it also reconciles (or kills) the old "250 MS/s" note against 60 MHz SPI3 physics.
+2. **Tap the isolated meter bus** — the multimeter is a separate SD750x SoC behind a π122U31 digital isolator ([board revisions](docs/board_revisions.md), #37, #88 — *not* an FPGA function; see the errata banners in [ARCHITECTURE.md](reverse_engineering/ARCHITECTURE.md) and [FPGA_PROTOCOL_COMPLETE.md](reverse_engineering/FPGA_PROTOCOL_COMPLETE.md)). Its RX/TX/GND/3V3 test pads sit on the MCU side: an ordinary 3.3 V USB-serial adapter logs live meter traffic across functions and ranges, feeding the decoder corpus behind the range/format corner cases (#101 lineage).
+3. **Name the mystery output** — the lone right-edge OBUF is now pinned down precisely: package **pin 32** (site IOR13A, tile R13C20), driven by **DFF4 at grid(11,6) = tile R12C7**, whose data comes from a co-located LUT4 fed by wider measurement-side logic ([M44/M45 in the progress log](reverse_engineering/fpga-bitstream/docs/06-progress-log.md)). Trigger line? Status flag? A probe on pin 32 — or the PCB trace — names it.
+4. **If you have a full-license Gowin IDE** (not the Education edition): synthesize a minimal rPLL design for the GW1N-1P5C/GW1N-UV2 part and share the resulting attribute bits or bitstream. It would independently confirm the configuration surface we decoded from the Education device file, and settle the divider-encoding question with vendor-generated ground truth.
+5. **Map the remaining bonded FPGA pins** — the pad census ([progress log M45](reverse_engineering/fpga-bitstream/docs/06-progress-log.md)) established which of the GW1N-UV2's 48 QFN positions the design actually uses: the SPI3 quad (16/17/23/24), ADC capture lines, JTAG — and a few with unidentified board-side connections. If you have PCB photos, a #37-style inventory, or a multimeter and patience: what connects to FPGA **pins 2/3 (LPLL_T_FB/LPLL_C_FB — dedicated PLL feedback positions!)**, **pin 19** (the one deep-cone input besides SPI3), **pins 37/38 (DONE/READY)**, and **40–43**? Each answer closes an open question about the boot handshake or the PLL input topology.
+Details and the full staged plan: [`docs/09-custom-bitstream-plan.md`](reverse_engineering/fpga-bitstream/docs/09-custom-bitstream-plan.md) (S0 bundle).
 
 ### 4. Board variant documentation
 We know of two board revisions: V1.4, and an earlier unlabelled board documented in detail by [@saulvalenzuela23](https://github.com/saulvalenzuela23). Both revisions are now confirmed to run `guest-coldtrace` and capture live traces. See [docs/board_revisions.md](docs/board_revisions.md) for full hardware inventories and architecture differences. If your 2C53T looks different from [our photos](docs/images/), photos of your PCB are extremely valuable — especially near the FPGA, SPI flash, and analog frontend.

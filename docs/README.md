@@ -9,6 +9,7 @@ Open-source replacement firmware for the FNIRSI 2C53T handheld oscilloscope / mu
 ## Top-Level
 
 - [Feature specs](specs/) — the plan: one promotion-ladder spec per feature, plus the catalog of what's missing and the community-demand audit
+- [Stock V1.2.0 reference measurements](reference/stock_v120_measurements.md) — one unit under stock against a Brymen BM869s (#122): the generator's level, 52 Ω output impedance and frequency, the meter's DC and AC volts (RMS, response by frequency, when its frames carry a frequency), the inputs, CH1 against CH2, two RC low-passes; tables with links to the logs
 - [Board revisions](board_revisions.md) — V1.4 vs the earlier unlabelled board: parts identified on each (ADC, meter chip, boost/charger), the stock meter command table, and which board OpenScope runs on
 - [Current dev plan (2026-09-22)](dev_plan_2026-09-22.md) — after the EXP-53/54 acquisition session: the missing trigger-level control, free pre-trigger capture, un-rotating the record, M1 + v0.4.0, the community queue
 - [Dev plan (2026-09-12)](dev_plan_2026-09-12.md) — superseded; the meter-session plan, mostly ticked
@@ -51,6 +52,7 @@ Feature brainstorms, market research, and community feedback. These capture the 
 
 RE methodology and analysis docs. The primary RE artifacts live in [`reverse_engineering/`](../reverse_engineering/) — these are supplementary.
 
+- [FPGA Bitstream RE](../reverse_engineering/fpga-bitstream/README.md) — the stock GW1N-UV2 bitstream decoded from the inside (clock tree, receiver FSM, BSRAM architecture, custom-bitstream plan + mode-library decision); analysis tools and regeneration steps included
 - [Firmware Analysis](re/firmware_analysis.md) — Binary structure, version history (V1.0.3-V1.2.0), size comparison
 - [Function Map](re/function_map.md) — Named functions, variables, two-region string system
 - [RE Guide](re/re_guide.md) — Tools (Ghidra, binwalk), methodology, how to get started

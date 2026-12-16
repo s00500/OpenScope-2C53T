@@ -5,6 +5,10 @@
 - **Build:** before: `guest-coldtrace` 8c3caaa (`Nov 25 23:59:30`); after: the
   same + `acq_gate.h` (`Nov 26 11:01:05`)
 - **Setup:** loopback, GEN into CH1 (BNC); CH1 x1, DC, timebase 0x0E, AUTO
+- **Context:** found on the s00500 fork (`feat/remote-control`), where the
+  generator runs on stock's DAC2/PA5 path (deOliveira-R's port, #68), so GEN
+  served as the DC source. Any DC source that rails the ADC reproduces it; the
+  gate below is the same on `main`. The commit hashes above are the fork's.
 - **Status:** CONFIRMED and FIXED.
 
 ## 1. Problem
