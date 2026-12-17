@@ -50,10 +50,13 @@
 #include <stdbool.h>
 
 /*
- * A record whose peak-to-peak is below this is treated as "no discernible
- * signal": the mid-level threshold would be sitting inside the noise, so duty
- * and cycle count would be counting noise, not the waveform. 6 counts of
- * 255 ~ 2.4% of the ADC span.
+ * A record whose ROBUST peak-to-peak (pp_robust, 0.5% trimmed from each end)
+ * is below this is treated as "no discernible signal": the mid-level
+ * threshold would be sitting inside the noise, so duty and cycle count would
+ * be counting noise, not the waveform. 6 counts of 255 ~ 2.4% of the ADC
+ * span. Raw pp was used until 2026-12-16; a single noise spike opened it.
+ * The cost: a pulse narrower than 0.5% of the record (5 samples of 1024)
+ * is trimmed away and its record reads as no signal.
  */
 #define SCOPE_MEASURE_MIN_PP  6u
 
@@ -74,6 +77,14 @@ typedef struct {
      * nothing; a pure triangle loses ~1% by construction. Use THIS for any
      * voltage the user reads; keep `pp` for validity thresholds. */
     uint8_t  pp_robust;
+    /* The two ends of that trimmed span (pp_robust == hi_robust - lo_robust).
+     * The measurement strip's +Pk / -Pk are hi_robust - mean and
+     * mean - lo_robust: peaks ABOUT THE MEAN, the only levels this
+     * instrument can put in volts, since its calibration is gain only and
+     * has no 0 V reference (scope_cal.h, finding F44). Their sum is the Vpp
+     * shown beside them, by construction. */
+    uint8_t  lo_robust;
+    uint8_t  hi_robust;
     /* A sample sits on an ADC rail as stored (adc_rail.h: at or above 227,
      * at or below 3; never 0 / 255), the same test the mask uses (mask_pf.c,
      * MASK_PF_R_CLIPPED). The extremes are then the rail's, not
@@ -86,7 +97,7 @@ typedef struct {
     float    mean;          /* DC level                                      */
     float    ac_rms;        /* RMS about the mean (mean removed)             */
 
-    /* True once pp >= SCOPE_MEASURE_MIN_PP. When false, duty_pct and cycles
+    /* True once pp_robust >= SCOPE_MEASURE_MIN_PP. When false, duty_pct and cycles
      * are meaningless and MUST NOT be displayed. */
     bool     level_valid;
 

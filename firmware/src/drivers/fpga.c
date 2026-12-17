@@ -3651,6 +3651,35 @@ uint16_t fpga_acq_auto_wait_get(void)
     return (uint16_t)ms;
 }
 bool fpga_acq_auto_wait_is_override(void) { return acq_auto_wait_ms != 0; }
+
+/* ── Trigger state for the UI (F05, softkey UI P2 slice 2, 2026-12-16) ──
+ * The badge used to be fixed text per mode: "Trig'd" in NORMAL whether or
+ * not anything had triggered. The acquisition task publishes what it saw;
+ * this turns it into the state a scope shows. "Recent" is two of the
+ * FPGA's own cycles (a 1024-sample fill plus the ~200 ms hold, EXP-72) plus
+ * slack, at least a second, so the badge does not flicker between records. */
+static volatile uint32_t acq_trig_last_tick;   /* last committed TRIGGERED record */
+static volatile bool     acq_trig_any;         /* one has been committed at all */
+static volatile bool     acq_single_done_pub;  /* SINGLE has its record */
+static volatile bool     acq_single_rearm_req; /* the UI asked for another */
+
+void fpga_acq_single_rearm(void) { acq_single_rearm_req = true; }
+
+fpga_trig_state_t fpga_acq_trigger_state(void)
+{
+    const scope_state_t *ss = scope_state_get();
+    const trigger_mode_t mode = ss ? ss->trigger.mode : TRIG_AUTO;
+    if (mode == TRIG_SINGLE)
+        return acq_single_done_pub ? FPGA_TRIG_ST_DONE : FPGA_TRIG_ST_ARMED;
+    const float fs = scope_timebase_sample_rate(acq_rate_idx);
+    uint32_t window_ms = (fs > 0.0f) ? (uint32_t)(2.0f * (1024.0f / fs * 1000.0f + 250.0f)) + 500u
+                                     : 1500u;
+    if (window_ms < 1000u) window_ms = 1000u;
+    const bool recent = acq_trig_any &&
+        (xTaskGetTickCount() - acq_trig_last_tick) <= pdMS_TO_TICKS(window_ms);
+    if (recent) return FPGA_TRIG_ST_TRIGD;
+    return (mode == TRIG_NORMAL) ? FPGA_TRIG_ST_WAIT : FPGA_TRIG_ST_AUTO;
+}
 void fpga_acq_pair_gap_set(uint16_t ms)   { acq_pair_gap_ms = ms; }
 void fpga_acq_post_edge_set(uint16_t ms)  { acq_post_edge_ms = ms; }
 /* Post-edge delay in force. Override if set; else DERIVED (EXP-46, 2026-09-14,
@@ -3752,10 +3781,13 @@ uint8_t fpga_acq_read_br_get(void)      { return acq_read_br; }
 uint16_t fpga_acq_pair_gap_get(void)    { return acq_pair_gap_ms; }
 uint8_t fpga_acq_trig_code_get(void)      { return acq_trig_code; }
 uint8_t fpga_acq_trig_src_code_get(void)  { return acq_trig_src_code; }
+uint8_t fpga_acq_trig_source_get(void)    { return acq_trig_src_code; }
 
 /* UI trigger level (-100..100, screen pixels about mid-scale, the renderer's
  * own convention: SCOPE_H px == 256 counts, SCOPE_H = LCD_HEIGHT-16-18 = 206
- * in scope_ui.c) -> reg 0x08 code. Keep the 206 in step with scope_ui.c. */
+ * in scope_ui.c) -> reg 0x08 code. Keep the 206 in step with scope_ui.c.
+ * (Main's softkey layout derives it from scope_geom.h's SCOPE_PLOT_H = 168;
+ * this fork keeps its own 206 px plot, so not that constant.) */
 uint8_t fpga_trigger_code_from_level(int level)
 {
     if (level < -100) level = -100;
@@ -4018,6 +4050,12 @@ static void fpga_warmtest_acq_task(void *pv)
      * hold until the mode is re-selected. */
     bool capture_in_flight = false;
     bool single_done = false;
+    /* SINGLE arm (OK, RUN, or selecting the mode): the FPGA holds a completed
+     * record until it is read (EXP-53), so the first read after an arm can
+     * return one captured BEFORE it -- on the bench (2026-12-16) OK with the
+     * signal already removed went straight to "Done" with the old signal.
+     * That read is consumed unpublished; it also starts the fresh capture. */
+    bool single_discard = false;
     uint32_t last_handover_tick = 0;   /* EXP-54: tick of the last PC0-strobed read */
     uint32_t last_read_tick = 0;
     uint32_t last_commit_tick = 0;
@@ -4093,8 +4131,15 @@ static void fpga_warmtest_acq_task(void *pv)
         trigger_mode_t mode_now = (ss_acq == NULL) ? TRIG_AUTO : ss_acq->trigger.mode;
         if (mode_now != last_mode) {           /* re-selecting SINGLE re-arms it */
             single_done = false;
+            single_discard = (mode_now == TRIG_SINGLE);
             last_mode = mode_now;
         }
+        if (acq_single_rearm_req) {            /* OK in SINGLE (F32, 2026-12-16) */
+            acq_single_rearm_req = false;
+            single_done = false;
+            single_discard = true;
+        }
+        acq_single_done_pub = single_done;
         if (acq_reprime_req) {                 /* a register write dropped the capture */
             acq_reprime_req = false;
             capture_in_flight = false;
@@ -4206,6 +4251,11 @@ static void fpga_warmtest_acq_task(void *pv)
             polls_since_handover++;
             fpga.acq_poll_reads++;
         }
+        if (single_discard) {
+            single_discard = false;            /* a pre-arm record: not this shot */
+            fpga.acq_single_discards++;
+            continue;
+        }
         if (!triggered) {
             if (auto_mode && acq_gate_enable) {
                 acq_gate_skips++;                /* GATE ON: never show the roll */
@@ -4227,8 +4277,8 @@ static void fpga_warmtest_acq_task(void *pv)
          * NORMAL/SINGLE keep holding (SINGLE is not consumed). AUTO shows it,
          * as free-run, once nothing has been committed for a whole budget
          * (trig_edge_show_wrong_edge, 2026-11-27: AUTO froze when every
-         * record was the other edge). Classified on CH1, where reg 0x08's
-         * level was measured. UNKNOWN (seam not recoverable -- typically a
+         * record was the other edge). Classified on the SOURCE channel's
+         * record (reg 0x06; CH1 until 2026-12-16). UNKNOWN (seam not recoverable -- typically a
          * fast periodic signal, whose display the soft trigger already
          * aligns to the chosen edge) is committed unfiltered and counted. */
         if (triggered && acq_edge_filter) {
@@ -4302,8 +4352,14 @@ static void fpga_warmtest_acq_task(void *pv)
             data_ready = true;
             if (triggered)
                 fpga.acq_last_latency_ms = xTaskGetTickCount() - fpga.pc0_last_tick;
-            if (mode_now == TRIG_SINGLE && triggered)
+            if (triggered) {
+                acq_trig_last_tick = xTaskGetTickCount();
+                acq_trig_any = true;
+            }
+            if (mode_now == TRIG_SINGLE && triggered) {
                 single_done = true;            /* one triggered record, then hold */
+                acq_single_done_pub = true;
+            }
         } else {
             fpga.spi3_total_timeouts++;    /* rejected frame — shows in TO: */
             /* Dry-spell recovery only: after a run of rejected reads (a dead

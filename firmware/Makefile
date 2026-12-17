@@ -36,6 +36,9 @@ C_SOURCES += src/ui/status_bar.c
 C_SOURCES += src/ui/scope_ui.c
 C_SOURCES += src/ui/meter_ui.c
 C_SOURCES += src/ui/softkey.c
+# src/ui/scope_softkey.c and scope_strip.c (main's softkey UI P2) are not
+# built here: this fork keeps its own scope key map (2026-12-17).
+C_SOURCES += src/ui/drawstat.c
 C_SOURCES += src/ui/fuse_model.c
 C_SOURCES += src/ui/siggen_ui.c
 C_SOURCES += src/ui/settings_ui.c
@@ -63,6 +66,7 @@ C_SOURCES += src/drivers/esp_comm.c
 C_SOURCES += src/drivers/watchdog.c
 C_SOURCES += src/drivers/button_scan.c
 C_SOURCES += src/drivers/continuity_buzzer.c
+C_SOURCES += src/drivers/buzzer_pwm.c
 C_SOURCES += src/drivers/dfu_boot.c
 C_SOURCES += src/drivers/battery.c
 C_SOURCES += src/drivers/fpga.c
@@ -764,12 +768,22 @@ test-move-mode: $(BUILD_DIR)/test_move_mode
 # negative control. See tests/test_font.c.
 $(BUILD_DIR)/test_font: tests/test_font.c src/fonts/font.c src/fonts/font.h \
                         src/fonts/font_small.c src/fonts/font_medium.c \
-                        src/fonts/font_large.c src/fonts/font_xlarge.c | $(BUILD_DIR)
+                        src/fonts/font_large.c src/fonts/font_xlarge.c \
+                        src/fonts/font_huge.c src/fonts/font_unit.c | $(BUILD_DIR)
 	$(HOST_CC) -std=gnu11 -Wall -Wextra -Werror -Isrc/fonts -Isrc/drivers $< src/fonts/font.c \
 		src/fonts/font_small.c src/fonts/font_medium.c src/fonts/font_large.c \
-		src/fonts/font_xlarge.c -o $@
+		src/fonts/font_xlarge.c src/fonts/font_huge.c src/fonts/font_unit.c -o $@
 
 test-font: $(BUILD_DIR)/test_font
+	$<
+
+# The LCD driver's fast paths (window cache, fill, blit, one-column blit)
+# against an ST7789 model and a naive reference frame, panel AND screenshot
+# shadow. lcd.c is #included with LCD_HOST_BUS. See tests/test_lcd_shadow.c.
+$(BUILD_DIR)/test_lcd_shadow: tests/test_lcd_shadow.c src/drivers/lcd.c src/drivers/lcd.h | $(BUILD_DIR)
+	$(HOST_CC) -std=gnu11 -O2 -Wall -Wextra -Werror -Wno-unused-function -Isrc/drivers $< -o $@
+
+test-lcd-shadow: $(BUILD_DIR)/test_lcd_shadow
 	$<
 
 # Boot classification for the charge screen (drivers/power.c): which resets
@@ -824,6 +838,16 @@ $(BUILD_DIR)/test_trig_edge: tests/test_trig_edge.c src/dsp/trig_edge.c src/dsp/
 test-trig-edge: $(BUILD_DIR)/test_trig_edge
 	$<
 
+# Component tester: resistor bands, and the diode family bands measured in
+# #135 (#141). Every reading behind the table is checked against it.
+$(BUILD_DIR)/test_component: tests/test_component.c src/tasks/component_test.c \
+                             src/tasks/component_test.h | $(BUILD_DIR)
+	$(HOST_CC) -std=gnu11 -O2 -Wall -Wextra -Werror -Isrc/tasks \
+		$< src/tasks/component_test.c -lm -o $@
+
+test-component: $(BUILD_DIR)/test_component
+	$<
+
 # Acquisition frame gate (EXP-82): a railed input is live data, a dead bus
 # (MISO pulled up, 0xFF in every byte) is not, and neither is the open config
 # port of a part whose configuration failed. Two older gates as controls.
@@ -869,7 +893,7 @@ $(BUILD_DIR)/test_continuity_veto: tests/test_continuity_veto.c src/drivers/cont
 test-continuity-veto: $(BUILD_DIR)/test_continuity_veto
 	$<
 
-.PHONY: test-autoset all clean disasm size renode soak-test soak-quick flash flash-dfu bootloader flash-bootloader flash-all guest guest-warmtest guest-usart-silent emu test-meter-data test-meter-auto test-meter-voltage-wave test-fpga-meter-plan test-stock-meter-literals test-meter test-scope-measure test-scope-cal test-scope-timebase test-scope-freq test-redraw-gate test-band-holes test-trig-menu test-move-mode test-display-trace test-scope-vmap test-fft-live test-trig-edge test-acq-gate test-mask-pf test-siggen test-fuse test-config-persist guest-persist guest-caldump guest-coldtrace-slow guest-coldtrace-la guest-debugclk guest-configA-gap guest-configA-csdummy guest-configA-gapless guest-bringup guest-bringup-bb guest-bringup-bb-slow guest-coldtrace-hwspi guest-bringup-bb-faithful fpga-alt-header guest-coldtrace-meter test-bode test-shmem-layout test-font
+.PHONY: test-autoset all clean disasm size renode soak-test soak-quick flash flash-dfu bootloader flash-bootloader flash-all guest guest-warmtest guest-usart-silent emu test-meter-data test-meter-auto test-meter-voltage-wave test-fpga-meter-plan test-stock-meter-literals test-meter test-scope-measure test-scope-cal test-scope-timebase test-scope-freq test-redraw-gate test-band-holes test-trig-menu test-move-mode test-display-trace test-scope-vmap test-fft-live test-trig-edge test-acq-gate test-mask-pf test-siggen test-fuse test-config-persist guest-persist guest-caldump guest-coldtrace-slow guest-coldtrace-la guest-debugclk guest-configA-gap guest-configA-csdummy guest-configA-gapless guest-bringup guest-bringup-bb guest-bringup-bb-slow guest-coldtrace-hwspi guest-bringup-bb-faithful fpga-alt-header guest-coldtrace-meter test-bode test-shmem-layout test-font test-component test-lcd-shadow
 
 # Bode sweep maths (step frequency, gain/phase, -3 dB bandwidth) and
 # bode_init(), which since the 2026-11-11 RAM diet fills a caller-owned result
@@ -888,6 +912,21 @@ $(BUILD_DIR)/test_shmem_layout: tests/test_shmem_layout.c src/dsp/shared_mem.c s
 	$(HOST_CC) -std=gnu11 -O1 -Wall -Wextra -Werror -Isrc/dsp $< src/dsp/shared_mem.c -o $@
 $(BUILD_DIR)/test_shmem_layout_cmsis: tests/test_shmem_layout.c src/dsp/shared_mem.c src/dsp/shared_mem.h src/dsp/fft.h | $(BUILD_DIR)
 	$(HOST_CC) -std=gnu11 -O1 -Wall -Wextra -Werror -DUSE_CMSIS_DSP -Isrc/dsp $< src/dsp/shared_mem.c -o $@
+
+# Scope softkeys (main's softkey UI P2, test_scope_softkey.c): not built in
+# this fork, which keeps its own scope key map (2026-12-17); its scope_state
+# has no softkey focus fields for scope_softkey.c to compile against.
+
+# Measurement strip (softkey UI P2, slice 2): every preset over extreme
+# inputs must fit its 77 px cell; +Pk + -Pk == Vpp; formatter rounding edges.
+$(BUILD_DIR)/test_scope_strip: tests/test_scope_strip.c src/ui/scope_strip.c src/ui/scope_strip.h \
+                               src/fonts/font.c src/fonts/font_small.c | $(BUILD_DIR)
+	$(HOST_CC) -std=gnu11 -Wall -Wextra -Werror -Isrc/ui -Isrc/fonts -Isrc/drivers \
+	    $< src/ui/scope_strip.c src/fonts/font.c src/fonts/font_small.c -lm -o $@
+
+.PHONY: test-scope-strip
+test-scope-strip: $(BUILD_DIR)/test_scope_strip
+	$<
 
 .PHONY: test-shmem-layout
 test-shmem-layout: $(BUILD_DIR)/test_shmem_layout $(BUILD_DIR)/test_shmem_layout_cmsis

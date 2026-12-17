@@ -21,6 +21,7 @@
 #include "cal_backup.h"
 #include "rtt.h"
 #include "continuity_buzzer.h"
+#include "buzzer_pwm.h"
 #include "esp_comm.h"
 #include "battery.h"
 #include "button_scan.h"
@@ -52,6 +53,7 @@
 #include "meter_data.h"
 #include "ui.h"
 #include "../tasks/scope_autoset.h"
+#include "drawstat.h"
 #include "../ui/scope_state.h"
 #include "../util/settings_store.h"
 #include "../ui/scope_cal.h"
@@ -250,8 +252,12 @@ void usb_debug_init(void)
     s_cdc_handler.setup_handler = cdc_setup_spy;
     usbd_core_init(&usb_core_dev, USB, &s_cdc_handler, &cdc_desc_handler, 0);
 
-    /* Enable USB pull-up — device becomes visible to host */
-    usbd_connect(&usb_core_dev);
+    /* The pull-up (usbd_connect) waits for vUsbDebugTask. From the first
+     * FreeRTOS call in main() until the scheduler starts, BASEPRI masks this
+     * IRQ (priority 6), and a host that sees the pull-up then gets no answer
+     * to SET_ADDRESS and gives up on the port. That is why plain builds,
+     * which talk to the meter and the scope before the scheduler, lost CDC
+     * on every boot while coldtrace builds kept it (EXP-100). */
 #endif
 }
 
@@ -1631,7 +1637,7 @@ static void cmd_buzzer_test(const char *args)
     uint32_t duration = 750;
     bool started = false;
     bool active = false;
-    uint32_t toggles = 0;
+    uint32_t starts = 0;
     uint32_t create_failures = 0;
 
     if (args && *args) {
@@ -1642,12 +1648,12 @@ static void cmd_buzzer_test(const char *args)
     }
 
     continuity_buzzer_force_ms(duration);
-    continuity_buzzer_snapshot(&started, &active, &toggles, &create_failures);
-    usb_debug_printf("buzzer forced_ms=%lu task=%u active=%u toggles=%lu create_fail=%lu\r\n",
+    continuity_buzzer_snapshot(&started, &active, &starts, &create_failures);
+    usb_debug_printf("buzzer forced_ms=%lu task=%u active=%u starts=%lu create_fail=%lu\r\n",
                      duration,
                      started ? 1U : 0U,
                      active ? 1U : 0U,
-                     toggles,
+                     starts,
                      create_failures);
 }
 
@@ -1674,6 +1680,91 @@ static void cmd_buzzer_status(void)
                      have && r.valid ? (long)(r.value * 1000.0f) : -1L,
                      have && r.valid && r.unit_suffix ? r.unit_suffix : "-",
                      have ? (unsigned)r.result_class : 0U);
+}
+
+/* beep <hz> [ms] [duty]                 play one tone
+ * beep sweep <from> <to> <step> [ms]    a tone per step, a gap between
+ * beep tone [hz [duty]]                 show or set the continuity tone
+ * Tones come from TMR11 (buzzer_pwm.c). The shell task sleeps through them,
+ * so the prompt returns when they end. */
+static bool beep_parse(const char **pp, uint32_t *out)
+{
+    const char *p = *pp;
+    while (*p == ' ') p++;
+    if (*p < '0' || *p > '9') return false;
+    char *end;
+    unsigned long v = strtoul(p, &end, 10);
+    *out = (uint32_t)v;
+    *pp = end;
+    return true;
+}
+
+static void beep_play(uint32_t hz, uint32_t ms, uint32_t duty)
+{
+    uint32_t got_hz = 0, got_duty = 0;
+    buzzer_pwm_set(hz, duty);
+    buzzer_pwm_get(&got_hz, &got_duty);
+    usb_debug_printf("beep %lu Hz %lu ms duty %lu%%\r\n", got_hz, ms, got_duty);
+    vTaskDelay(pdMS_TO_TICKS(ms));
+    buzzer_pwm_off();
+}
+
+static void cmd_beep(const char *args)
+{
+    const char *p = args ? args : "";
+    while (*p == ' ') p++;
+    uint32_t a = 0, b = 0, c = 0;
+
+    if (strncmp(p, "tone", 4) == 0) {
+        p += 4;
+        if (beep_parse(&p, &a)) {
+            uint32_t duty = 40;
+            if (beep_parse(&p, &b)) duty = b;
+            if (a < BUZZER_HZ_MIN || a > BUZZER_HZ_MAX || duty > BUZZER_DUTY_MAX) {
+                usb_debug_printf("tone: %u..%u Hz, duty 0..%u%%\r\n",
+                                 BUZZER_HZ_MIN, BUZZER_HZ_MAX, BUZZER_DUTY_MAX);
+                return;
+            }
+            continuity_buzzer_tone_set(a, duty);
+        }
+        continuity_buzzer_tone_get(&a, &b);
+        usb_debug_printf("continuity tone %lu Hz duty %lu%%\r\n", a, b);
+        return;
+    }
+
+    if (strncmp(p, "sweep", 5) == 0) {
+        p += 5;
+        uint32_t ms = 300;
+        if (!beep_parse(&p, &a) || !beep_parse(&p, &b) || !beep_parse(&p, &c) ||
+            c == 0 || a < BUZZER_HZ_MIN || b > BUZZER_HZ_MAX || a > b) {
+            usb_send_str("Usage: beep sweep <from> <to> <step> [ms<=2000]\r\n");
+            return;
+        }
+        uint32_t m;
+        if (beep_parse(&p, &m)) ms = m;
+        if (ms > 2000u || (b - a) / c > 40u) {
+            usb_send_str("sweep: at most 41 steps of at most 2000 ms\r\n");
+            return;
+        }
+        for (uint32_t f = a; f <= b; f += c) {
+            beep_play(f, ms, 40);
+            vTaskDelay(pdMS_TO_TICKS(ms / 2u + 100u));
+        }
+        return;
+    }
+
+    if (!beep_parse(&p, &a)) {
+        usb_send_str("Usage: beep <hz> [ms<=3000] [duty<=50]\r\n");
+        return;
+    }
+    uint32_t ms = 300, duty = 40;
+    if (beep_parse(&p, &b)) ms = b;
+    if (beep_parse(&p, &c)) duty = c;
+    if (a < BUZZER_HZ_MIN || a > BUZZER_HZ_MAX || ms > 3000u || duty > BUZZER_DUTY_MAX) {
+        usb_send_str("Usage: beep <hz 20..20000> [ms<=3000] [duty<=50]\r\n");
+        return;
+    }
+    beep_play(a, ms, duty);
 }
 
 static void cmd_gpio_read(const char *args)
@@ -2759,17 +2850,18 @@ static void cmd_fpga_scope_edge(const char *args)
                      fpga_acq_edge_filter_get() ? "ON" : "OFF");
 }
 
-/* `fpga scope source [ch1|ch2]` (EXP-86) — the trigger source: scope_state
- * AND reg 0x06, through fpga_apply_trigger_source() (which parks the acq task
- * itself). Prints the state and the code in force, so a disagreement shows. */
+/* `fpga scope source [ch1|ch2|1|2]` (EXP-86) -- the trigger source:
+ * scope_state AND reg 0x06, through fpga_apply_trigger_source() (which parks
+ * the acq task itself). Prints the state and the code in force, so a
+ * disagreement shows. Main's form takes 1|2; both are accepted. */
 static void cmd_fpga_scope_source(const char *args)
 {
     while (*args == ' ') args++;
     scope_state_t *ss = scope_state_get();
     if (*args) {
         trigger_source_t to;
-        if      (strncmp(args, "ch1", 3) == 0) to = TRIG_SRC_CH1;
-        else if (strncmp(args, "ch2", 3) == 0) to = TRIG_SRC_CH2;
+        if      (strncmp(args, "ch1", 3) == 0 || *args == '1') to = TRIG_SRC_CH1;
+        else if (strncmp(args, "ch2", 3) == 0 || *args == '2') to = TRIG_SRC_CH2;
         else { usb_send_str("usage: fpga scope source [ch1|ch2]\r\n"); return; }
         const bool on = (to == TRIG_SRC_CH2) ? ss->ch2.enabled : ss->ch1.enabled;
         if (!on) { usb_send_str("refused: that channel is off\r\n"); return; }
@@ -3436,7 +3528,10 @@ static void cmd_fpga_scope_freq(const char *args)
         usb_debug_printf("  %2lu  %-8s  %6lu.%03lu Hz  bin %4lu.%02lu  "
                          "sharp %lu.%02lu  win %u\r\n",
                          (unsigned long)i,
-                         ok ? "ANSWER" : "refuse",
+                         ok ? "ANSWER" :
+                         r.why == SCOPE_FREQ_WHY_FS_LOW  ? "fs-low" :
+                         r.why == SCOPE_FREQ_WHY_TORN    ? "torn" :
+                         r.why == SCOPE_FREQ_WHY_LOW_BIN ? "low-bin" : "refuse",
                          (unsigned long)(mhz / 1000u), (unsigned long)(mhz % 1000u),
                          (unsigned long)r.bin,
                          (unsigned long)((r.bin - (float)(uint32_t)r.bin) * 100.0f),
@@ -4478,6 +4573,7 @@ static void cmd_mode(const char *args)
     if (strcmp(args, "scope") == 0) {
         current_mode = MODE_OSCILLOSCOPE;
         fpga_enter_scope_mode();
+        ui_request_redraw_all();
         usb_send_str("mode=scope\r\n");
         return;
     }
@@ -4545,6 +4641,7 @@ static void cmd_mode(const char *args)
          * double relay click reported during sweeps.
          */
         fpga_set_meter_mode((uint8_t)submode);
+        ui_request_redraw_all();
         usb_debug_printf("mode=meter submode=%lu (%s) layout=%lu (%s)\r\n",
                          submode,
                          meter_submode_name((uint8_t)submode),
@@ -5896,6 +5993,147 @@ static void cmd_meter_adc_snapshot(void)
                      meter_reading.valid ? 1U : 0U);
 }
 
+/* `ui lcdbench` -- the cost of the LCD primitives themselves, with the
+ * scheduler suspended so no other task touches the bus (2026-12-16). Draws
+ * over the plot band; press any key afterwards to repaint. Cycles at 240 MHz.
+ *   fill   lcd_fill_rect() over 320x168: per-pixel bus write + shadow copy
+ *   raw    the same window, bare *LCD_DATA_ADDR stores: the bus alone
+ *   window lcd_set_window() alone (11 bus writes, each with lcd_bus_delay)
+ *   pixel  lcd_set_pixel(): a window plus one pixel
+ *   cols   320 one-pixel columns composed in RAM and sent with
+ *          lcd_blit_rect(), the FFT view's shape
+ * Note `raw` runs from this file, which links high in flash, where the same
+ * loop measured 2.5x slower than in lcd.c (2026-12-16); it is a floor for
+ * this code, not for the bus. */
+/* `ui flashbench` -- read cost of MCU flash by address (2026-12-16).
+ *
+ * The same pixel loop measured 11 cycles/px in lcd.c (0x0800CC44) and 28 in
+ * this file (0x080222E8): code high in flash runs ~2.5x slower. The AT32F403A
+ * serves its first N KB of flash with zero wait states and the rest through
+ * the flash controller. This reads 512 words at each 16 KB step, twice:
+ * sequentially and at a 32-byte stride (each read a new line); the
+ * scheduler is suspended around each pair. EXP-95 measured the window's end
+ * at 0x08020000 with this.
+ *
+ * The loop's own instruction fetches must cost the same at every address,
+ * so only the DATA read is timed. The guest linker script puts .text.fast*
+ * in the zero-wait window (served from the SRAM mirror EOPB0 trades for);
+ * in other layouts the loop links wherever .text does. Not .data.ramfunc:
+ * RAM code on this target is the installer's, and test_ramfunc_isolated.py
+ * requires the raw-.bin walk from the installer to reach all of it. */
+__attribute__((section(".text.fast.flashbench"), noinline, used))
+static uint32_t flashbench_read(const volatile uint32_t *p, uint32_t words,
+                                uint32_t step)
+{
+    uint32_t acc = 0;
+    for (uint32_t i = 0; i < words * step; i += 4u * step)
+        acc += p[i] + p[i + step] + p[i + 2u * step] + p[i + 3u * step];
+    return acc;
+}
+
+static void cmd_ui_flashbench(void)
+{
+    volatile uint32_t sink = 0;
+    usb_send_str("addr        seq cyc/word  stride32 cyc/word\r\n");
+    for (uint32_t a = 0x08000000u; a < 0x08100000u; a += 0x4000u) {
+        uint32_t c0, t_seq, t_str;
+        vTaskSuspendAll();
+        c0 = DWT->CYCCNT;
+        sink += flashbench_read((const volatile uint32_t *)a, 512u, 1u);
+        t_seq = DWT->CYCCNT - c0;
+        c0 = DWT->CYCCNT;
+        sink += flashbench_read((const volatile uint32_t *)a, 256u, 8u);
+        t_str = DWT->CYCCNT - c0;
+        xTaskResumeAll();
+        usb_debug_printf("%08lX  %3lu.%02lu      %3lu.%02lu\r\n", (unsigned long)a,
+                         (unsigned long)(t_seq / 512u), (unsigned long)(t_seq % 512u * 100u / 512u),
+                         (unsigned long)(t_str / 256u), (unsigned long)(t_str % 256u * 100u / 256u));
+    }
+    (void)sink;
+}
+
+static void cmd_ui_lcdbench(void)
+{
+    const uint16_t y0 = 18u, w = 320u, h = 168u;
+    const uint32_t n = (uint32_t)w * h;
+    uint32_t c0, t_fill, t_raw, t_win, t_px;
+    vTaskSuspendAll();
+    c0 = DWT->CYCCNT;
+    lcd_fill_rect(0, y0, w, h, COLOR_BLACK);
+    t_fill = DWT->CYCCNT - c0;
+    c0 = DWT->CYCCNT;
+    lcd_set_window(0, y0, w, h);
+    for (uint32_t i = 0; i < n; i++) *LCD_DATA_ADDR = (uint16_t)(i & 0x1Fu);
+    t_raw = DWT->CYCCNT - c0;
+    c0 = DWT->CYCCNT;
+    for (uint32_t i = 0; i < 1000u; i++) lcd_set_window((uint16_t)(i % 320u), y0, 1, 1);
+    t_win = DWT->CYCCNT - c0;
+    c0 = DWT->CYCCNT;
+    for (uint32_t i = 0; i < 1000u; i++) lcd_set_pixel((uint16_t)(i % 320u), (uint16_t)(y0 + 20u + i / 320u), COLOR_GRAY);
+    t_px = DWT->CYCCNT - c0;
+    /* The FFT's shape: 320 one-pixel-wide columns, black over a bar. */
+    static uint16_t colbuf[168];
+    uint32_t t_col;
+    c0 = DWT->CYCCNT;
+    for (uint16_t x = 0; x < w; x++) {
+        for (uint16_t r = 0; r < h; r++) colbuf[r] = (r < (x % h)) ? COLOR_BLACK : COLOR_GREEN;
+        lcd_blit_rect(x, y0, 1, h, colbuf);
+    }
+    t_col = DWT->CYCCNT - c0;
+    xTaskResumeAll();
+    usb_debug_printf("fill   %lu px: %lu us, %lu cyc/px\r\n", (unsigned long)n,
+                     (unsigned long)(t_fill / 240u), (unsigned long)(t_fill / n));
+    usb_debug_printf("raw    %lu px: %lu us, %lu cyc/px\r\n", (unsigned long)n,
+                     (unsigned long)(t_raw / 240u), (unsigned long)(t_raw / n));
+    usb_debug_printf("window 1000: %lu us, %lu cyc each\r\n",
+                     (unsigned long)(t_win / 240u), (unsigned long)(t_win / 1000u));
+    usb_debug_printf("pixel  1000: %lu us, %lu cyc each\r\n",
+                     (unsigned long)(t_px / 240u), (unsigned long)(t_px / 1000u));
+    usb_debug_printf("cols   %lu px: %lu us, %lu cyc/px (compose + blit)\r\n", (unsigned long)n,
+                     (unsigned long)(t_col / 240u), (unsigned long)(t_col / n));
+}
+
+/* `ui drawstat [reset]` -- display cost per kind of repaint (drawstat.h).
+ * avg/last/max in microseconds; px and win are per draw. */
+static void cmd_ui_drawstat(const char *args)
+{
+    while (*args == ' ') args++;
+    if (strcmp(args, "reset") == 0) {
+        drawstat_reset();
+        usb_send_str("drawstat reset\r\n");
+        return;
+    }
+    if (strcmp(args, "selftest") == 0) {
+        /* Known answer for the away column (EXP-97): 10 ms spinning on this
+         * task, then 20 ms blocked. Expect wall ~30 ms, away ~20 ms. */
+        void *disp = drawstat_watched();      /* lend the watch to this task */
+        if (disp) vTaskSuspend((TaskHandle_t)disp);
+        drawstat_watch((void *)xTaskGetCurrentTaskHandle());
+        drawstat_mark_t m;
+        drawstat_begin(&m);
+        const uint32_t c0 = DWT->CYCCNT;
+        while (DWT->CYCCNT - c0 < 240000u * 10u) { }
+        vTaskDelay(pdMS_TO_TICKS(20));
+        const uint32_t wall = (DWT->CYCCNT - m.cyc) / 240u;
+        const uint32_t away = drawstat_away_cycles_since(&m) / 240u;
+        drawstat_watch(disp);
+        if (disp) vTaskResume((TaskHandle_t)disp);
+        usb_debug_printf("selftest wall %lu us away %lu us (expect ~30000 / ~20000)\r\n",
+                         (unsigned long)wall, (unsigned long)away);
+        return;
+    }
+    usb_send_str("kind          n     avg_us  last_us   max_us   px/draw  win/draw  away_us\r\n");
+    for (unsigned k = 0; k < DS_COUNT; k++) {
+        const drawstat_t *d = drawstat_get((drawstat_kind_t)k);
+        if (d->n == 0) continue;
+        usb_debug_printf("%-11s %6lu %8lu %8lu %8lu %9lu %9lu %8lu\r\n",
+                         drawstat_name((drawstat_kind_t)k), (unsigned long)d->n,
+                         (unsigned long)(d->sum_us / d->n), (unsigned long)d->last_us,
+                         (unsigned long)d->max_us, (unsigned long)(d->px / d->n),
+                         (unsigned long)(d->win / d->n), (unsigned long)(d->away_us / d->n));
+    }
+}
+
 static void cmd_ui_dump(void)
 {
     meter_autoselect_status_t auto_st;
@@ -5912,6 +6150,21 @@ static void cmd_ui_dump(void)
                      (int)settings_depth,
                      (int)settings_selected,
                      (int)settings_sub_selected);
+    /* The scope's channel selection, the trigger state the acquisition task
+     * reports (F05) and the source, as main's `ui state` prints them (this
+     * fork has no softkey menus or strip presets, so those fields are not). */
+    {
+        static const char *const ts_names[] = { "auto", "trigd", "wait", "ready", "done" };
+        const fpga_trig_state_t ts = fpga_acq_trigger_state();
+        const scope_state_t *ssd = scope_state_get();
+        usb_debug_printf("active_channel=%u scope_view=%u "
+                         "trig_state=%s trig_src=%u trig_src_reg=%u running=%u\r\n",
+                         (unsigned)active_channel + 1u, (unsigned)scope_view,
+                         ((unsigned)ts < 5u) ? ts_names[ts] : "?",
+                         ssd->trigger.source == TRIG_SRC_CH2 ? 2u : 1u,
+                         (unsigned)fpga_acq_trig_source_get() + 1u,
+                         (unsigned)ssd->running);
+    }
     usb_debug_printf("meter_ui draws=%lu full_clears=%lu partial_clears=%lu draw_us=%lu max_draw_us=%lu over_budget=%lu rendered_update=%lu last_full=%u live=%u continuity_flash=%u reading_valid=%u "
                      "reading_submode=%u updates=%lu display_updates=%lu\r\n",
                      meter_screen_draw_count,
@@ -8461,6 +8714,10 @@ static const shell_cmd_t shell_cmds[] = {
           "buzzer status                   Continuity beep: PC3 tone, veto, reading\r\n"),
     CMD_A("buzzer test", cmd_buzzer_test, 0,
           "buzzer test [ms]                Force continuity buzzer briefly\r\n"),
+    CMD_A("beep", cmd_beep, SC_NEEDARGS,
+          "beep <hz> [ms] [duty]           Play a tone (TMR11 on PB9)\r\n"
+          "beep sweep <lo> <hi> <step> [ms] A tone per step\r\n"
+          "beep tone [hz [duty]]           Show/set the continuity tone (RAM)\r\n"),
     CMD_A("mem read", cmd_mem_read, SC_NEEDARGS,
           "mem read <addr> [count]         Read 32-bit words\r\n" "  e.g.: mem read 0x40021000 4\r\n"),
     CMD_A("mem write", cmd_mem_write, SC_NEEDARGS,
@@ -8674,6 +8931,12 @@ static const shell_cmd_t shell_cmds[] = {
           "meter stream [count] [delay_ms] Print compact DMM frame stream\r\n"),
     CMD_V("meter adc-snapshot", cmd_meter_adc_snapshot, SC_EXACT,
           "meter adc-snapshot              Show read-only DMM waveform sampler state\r\n"),
+    CMD_V("ui lcdbench", cmd_ui_lcdbench, SC_EXACT,
+          "ui lcdbench                     Time LCD primitives (draws over the plot)\r\n"),
+    CMD_V("ui flashbench", cmd_ui_flashbench, SC_EXACT,
+          "ui flashbench                   MCU flash read cost by address (zero-wait boundary)\r\n"),
+    CMD_A("ui drawstat", cmd_ui_drawstat, 0,
+          "ui drawstat [reset|selftest]    Display cost per repaint kind (us, pixels, windows, away)\r\n"),
     CMD_V("ui dump", cmd_ui_dump, SC_EXACT,
           "ui dump                         Show current UI mode/redraw state\r\n"),
     CMD_A("meter wave", cmd_meter_wave_args, 0,
@@ -8985,9 +9248,11 @@ static esp_wave_result_t remote_waveform(uint8_t mask, esp_wave_snapshot_t *w)
         w->ch[c].count      = FPGA_ADC_BUF_SIZE;
         w->ch[c].vdiv_idx   = r;
         w->ch[c].vdiv_tier  = (uint8_t)scope_cal_get_tier(ch, r);
-        /* At the BNC, as esp_comm.h promises (the host applies the probe):
-         * scope_cal_volts_per_div() is probe-tip referred since 043926b. */
-        w->ch[c].uv_per_div = round_u32(scope_cal_mv_per_count(ch, r) * SCOPE_CAL_COUNTS_PER_DIV * 1000.0f);
+        /* At the BNC, as the header promises: mV/count x counts/div, not
+         * scope_cal_volts_per_div(), which has carried the 1X/10X probe
+         * factor since 043926b (review of #47 by s00500, 2026-12-16). */
+        w->ch[c].uv_per_div = round_u32(scope_cal_mv_per_count(ch, r) *
+                                        SCOPE_CAL_COUNTS_PER_DIV * 1000.0f);
     }
     return ESP_WAVE_OK;
 }
@@ -9084,6 +9349,10 @@ static void vUsbDebugTask(void *pvParameters)
     (void)pvParameters;
 
     dbg_shell_entered = 0xA5A5A5A5u;
+
+    /* Become visible to the host only now that the USB IRQ can be serviced
+     * (see usb_debug_init). */
+    usbd_connect(&usb_core_dev);
 
     uint8_t rx_buf[USBD_CDC_OUT_MAXPACKET_SIZE];
     uint8_t rtt_buf[64];

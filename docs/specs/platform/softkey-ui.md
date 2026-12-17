@@ -1,7 +1,7 @@
 # Spec: Softkey UI
 
 **Track:** platform
-**Stage now:** **S1** (2026-10-06): P0 + P1 (meter) built and shown on unit #1. Scope (P2) not started.
+**Stage now:** **S1** (2026-10-06): P0 + P1 (meter) built and shown on unit #1. Scope (P2) slice 1 built 2026-12-15: bar, Trigger / Measure / channel menus, channel on/off. Slice 2 built 2026-12-16: measurement strip with presets, trigger source + live trigger state, Single re-arm. The S3 host guard exists for the scope tables (`make test-scope-softkey`).
 **Champion:** David (design), Claude (implementation)
 
 ## What it is
@@ -93,10 +93,84 @@ None new. Constraints:
 - **Logic** is in `src/ui/fuse_model.c`, host-tested by `make test-fuse` (150 checks, including unit #1's shorted and open-lead series).
 - **Bug found on the way:** the current was 1000× low (F46).
 
+**Scope (P2), slice 1 (2026-12-15):**
+- **Layout:** the softkey bar replaces the 16 px info bar, so the plot is 192 px: 8 divisions of 24 px, still 32 counts per division, so calibration and volts/div labels keep their meaning (asserted at compile time). The plot geometry now has one home, `src/ui/scope_geom.h`; the trigger-level map in `fpga.c` and the persistence and cursor clamps used to carry their own copies of `206`. The old bar's readout (CH1/CH2 volts/div and coupling, timebase, trigger mode) moved to the top bar, plus the edge, `STOP` and a highlight on the selected channel.
+- **Time view:** Arrows (the old MOVE cycle) · Measure > · Trigger > · View. FFT views: Window · Trigger > · View. X-Y: Trigger > · View.
+- **Trigger menu:** Mode · Edge · Level (arrows set it while the menu is open; press = 50% of the CH1 span, through the same level->code map the register writer uses) · < Back. Fixes U04 (TRIGGER silently toggled cursors).
+- **Measure menu:** Cursors · Mask (teach / cancel / clear) · Stop fail (only while a mask exists) · < Back.
+- **CH1/CH2:** off -> on + menu; on -> menu; again with its menu open -> off (U01). The menu holds Coupling and Probe.
+- **AUTO** stays the mask key in the time view until Autoset (P3) takes it.
+- **Arrows while cursors are on** turns them off: cursors own the arrows, so cycling the focus underneath them changed a label and nothing else (the inert-controls rule the host test enforces).
+- **Host guard (S3, scope tables):** `make test-scope-softkey` links the real tables, bar, state and fonts with stubbed actions: every label has a handler, every press changes something, every label and value fits its cell, Back returns to the main bar, plus the CH-key and arrow-ownership rules. Four deliberate mutations each fail it.
+- **Bench scripts:** `coupling_bench.py` and `mask_bench.py` now drive the menus; `ui dump` reports `scope_menu=` so scripts can back out before pressing CHn (which turns the channel off when its menu is open).
+- **Not in slice 1:** the measurement strip (U03/F18), real trigger state (F05), Run/Stop that really stops (F06), Source (needs reg 0x06, #136), Invert.
+
+**Scope (P2), slice 2 (2026-12-16):**
+- **Measurement strip (U03, F18):** two 12 px rows between the plot and the bar, one per channel: a channel-coloured badge and four cells (label left, value right). The plot is 168 px: 8 divisions of 21 px, still 32 counts per division (asserted at compile time); the waterfall drops to 56 rows to keep its pool. The strip sits outside the live band, so `main.c` refreshes it at ~4 Hz on a new capture in every view; it does not measure from the compositor (2026-08-14: measuring there stalled acquisition). The mask verdict moved into the right half of CH2's row.
+- **Readout presets** (Measure -> Readout, not saved): **Basic** Freq · Vpp · Vrms · Duty; **Levels** +Pk · −Pk · Vpp · Vrms; **Timing** Freq · Per · Rise · Fall. Levels was going to be Max/Min/Mean; a gain-only calibration has no 0 V reference (F44), so it shows the peaks from the record's mean instead (+Pk + −Pk = Vpp). Every value has a no-reading form: `--`, `clip`, or counts/samples when the range or timebase has no measurement. `src/ui/scope_strip.c` is pure formatting with a host test (`make test-scope-strip`) that checks every preset × state against the real font metrics, with a sweep that fails on any "1000us"-style unit overflow.
+- **Trigger menu:** Mode · **Slope** · Level · < Back. Slope cycles CH1 ↑ → CH1 ↓ → CH2 ↑ → CH2 ↓ (source + edge in one key; a channel that is off is skipped, and turning the source channel off moves the trigger). The source is reg 0x06 through one writer, `fpga_apply_trigger_source()` (register first, the setting only if it took); the shell has `fpga scope source [1|2]`, and `ui dump` reports `trig_src=` (the setting) and `trig_src_reg=` (what is in force). Level 50% uses the source channel's record.
+- **Trigger state (F05):** the top bar shows `Auto`, `Trig'd`, `Wait`, `Ready`, `Done` or `STOP` from `fpga_acq_trigger_state()` (Trig'd = a triggered commit within about two records' time), plus `1^`/`2v` in the source channel's colour.
+- **OK in SINGLE (F32):** once it has captured (Done), OK arms it again; the first read after an arm is discarded, because the FPGA holds a record from before the arm (seen on the bench: OK with the signal removed went straight back to Done).
+- **Measure menu:** Cursors · **Mask** · **Readout** · < Back; the keys no longer move when a mask appears. Stop-on-fail folded into Mask: Off → Teach → **Stop** (a button teach starts at stop-on-fail, the old default) → **On** (keep testing) → Off.
+- **STOP (F06)** was already fixed by `279b81c`; confirmed on the bench here.
+- **Debug text:** `SPI3:` only in `SCOPE_DEBUG_OVERLAY` builds (U02); the `CH1` label in the plot is gone (the top bar and strip name channels).
+- **Fixed on the way:** the live compositor's grid used a literal 26 px (`% 26u`) left from before slice 1, so the live band's grid sat off the full-repaint grid on the 192 px plot. Fixed in slice 1 as `ebcc929` (computed from `SCOPE_GRID_PX`) before either merged.
+- **Bench (unit #1, JDS6600 on both inputs):** a scripted run read back `ui dump` and the frame generation: 9/9 (Auto/Trig'd/Wait states, Level 50%, STOP holds, Single re-arm, CH2 source with a CH1 control, Level 50% on CH2 = 134 for a 55..158 record) plus source-follow 3/3, and `bench_regression.py` GREEN 3/3 (trigger, mask 10/10, coupling 17/17; the run before was RED from a lost stop-on-fail request, fixed, see the capture README). Screenshots of each preset in `reverse_engineering/captures/regression/2026-12-16_p2_slice2/`.
+- **Not in slice 2:** full height for a lone channel, Invert, saving the Readout preset, a 0 V reference (and with it Max/Min/Mean).
+
 **Open:**
 - **Fuse view:** 0.1 mV resolution (F48); Cal leads is not saved across power-off. The screenshots are palette-quantised, so the fuse colours need a look on the real screen.
 - Graph and Stats keep their old layouts.
 - The `coldtrace` image offers functions it can't measure (only DC V works there); release decision pending.
+
+## Decided / open / parked
+
+UI feedback runs in **rounds**: an issue per round with an image to flash, a few task
+questions and a close date, and the [UI / UX feedback template](../../../.github/ISSUE_TEMPLATE/ux_feedback.yml)
+for anything else. This list is what each round starts from. Disagreeing with a decided
+item is welcome; bring the task it gets in the way of, and it moves to **Open** for the next
+round. Moved items keep their row, with the date and the reason.
+
+**Decided**
+
+| What | Why | Since |
+|---|---|---|
+| The four keys under the screen are softkeys with on-screen labels; the rightmost is always `◂ Back` in a menu | The benchtop and handheld convention; the stock fixed menus hid rows (F14) | 2026-10-06 |
+| CH1/CH2, Arrows, OK, AUTO, SAVE, MENU keep one meaning everywhere (see "What it is") | A key that means different things per screen has to be relearned per screen | 2026-10-06 |
+| No label without a handler: a softkey that's shown always does something visible | Ten inert controls found in 2026 (F41); host-tested | 2026-10-06 |
+| Every state change says what happened in a popup, in every mode | Popups were scope-only (F15) | 2026-10-06 |
+| Every screen defaults to a big reading you can see across the bench | As on a bench DMM (see "Prior art") | 2026-10-06 |
+| Redraws never blank first; they draw over the old content | Blank-then-draw flickers (meter 2026-10-06, FFT 2026-12-16) | 2026-10-06 |
+| Scope plot: 168 px, 8 divisions of 21 px, 32 counts a division | Calibration and volts/div labels keep their meaning on any layout | 2026-12-16 |
+| Measurement strip: two rows below the plot, one per channel, four cells each, from three presets | Stats over the trace hid CH2 (U03); presets beat a 30-item picker on four keys | 2026-12-16 |
+| No Max / Min / Mean until there is a 0 V reference | A gain-only calibration has no zero (F44); +Pk/−Pk from the mean instead | 2026-12-16 |
+| Trigger source and edge share one key (Slope: CH1 ↑ → CH1 ↓ → CH2 ↑ → CH2 ↓) | The Trigger menu has four keys: Mode · Slope · Level · Back | 2026-12-16 |
+| Colours and fonts are chosen through the four themes, not per request | Taste varies; themes let everyone have theirs | 2026-12-16 |
+
+**Open** (asked in the current round)
+
+- Softkey wording: do the labels say what the key does?
+- The three strip presets: are those the right measurements, in the right order?
+- Trigger and Measure menus: what did you reach for and not find?
+- FFT and Split views: readable, steady, fast enough?
+- Single, Stop and Run: is it clear which state the scope is in?
+
+**Parked** (planned, not now)
+
+| What | When |
+|---|---|
+| Autoset on AUTO | P3 |
+| Screenshot to flash on SAVE | P3 |
+| Signal generator and settings on softkeys | P3 |
+| Full height for a lone channel; Invert | After P2 |
+| Saving the Readout preset across power-off | After P2 |
+| Max / Min / Mean | Needs a 0 V reference |
+
+**Rounds**
+
+| Round | Issue | Image | Closes |
+|---|---|---|---|
+| 1 | #146 | [v0.6.0-rc1](https://github.com/DavidClawson/OpenScope-2C53T/releases/tag/v0.6.0-rc1) (`308446b`) | 2027-01-06 |
 
 ## Stage ladder
 

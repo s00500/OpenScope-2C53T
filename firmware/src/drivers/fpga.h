@@ -385,6 +385,7 @@ typedef struct {
     volatile uint32_t acq_edge_dropped;    /* edge filter: strobed records of the other edge, held (not shown) */
     volatile uint32_t acq_edge_unknown;    /* edge filter: not classifiable -> committed unfiltered */
     volatile uint32_t acq_edge_starved;    /* edge filter: other edge, shown as free-run (AUTO, nothing for a budget); not in dropped */
+    volatile uint32_t acq_single_discards; /* SINGLE: first read after an arm, held from before it (2026-12-16) */
     volatile uint32_t acq_held_dropped;    /* handovers on the first read after a hold (STOP, SINGLE, mask): stale, not shown */
     volatile uint32_t pc0_edges;           /* PC0 (data-ready) falling edges via EXINT0.
                                             * One per fresh ready event — the instrument
@@ -1115,6 +1116,26 @@ uint16_t fpga_acq_rearm_wait_get(void);
 /* AUTO-mode edge-wait budget before the free-run fallback read (EXP-42); 0 = compiled default. */
 void     fpga_acq_auto_wait_set(uint16_t ms);
 uint16_t fpga_acq_auto_wait_get(void);
+
+/* What the trigger is doing, for the top bar (F05). TRIGD: a triggered
+ * record was committed within the last two FPGA cycles. WAIT: NORMAL with
+ * none. AUTO: AUTO showing free-run records. ARMED / DONE: SINGLE before
+ * and after its one record. STOP is the UI's (scope_state.running). */
+typedef enum {
+    FPGA_TRIG_ST_AUTO = 0,
+    FPGA_TRIG_ST_TRIGD,
+    FPGA_TRIG_ST_WAIT,
+    FPGA_TRIG_ST_ARMED,
+    FPGA_TRIG_ST_DONE,
+} fpga_trig_state_t;
+fpga_trig_state_t fpga_acq_trigger_state(void);
+/* SINGLE: take one more record (OK on the scope, F32). Before 2026-12-16
+ * only re-selecting the mode re-armed it. */
+void fpga_acq_single_rearm(void);
+/* Trigger source in force on the wire, reg 0x06: 0 = CH1, 1 = CH2 (the
+ * same value as fpga_acq_trig_src_code_get(); main's name for it). The
+ * setter is fpga_apply_trigger_source(void) below, from scope_state. */
+uint8_t fpga_acq_trig_source_get(void);
 
 /* Stock's acquisition GATE: in AUTO, refuse to read without a data-ready
  * edge instead of free-running across the engine's write pointer (EXP-29

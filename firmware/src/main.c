@@ -51,6 +51,7 @@ extern void system_clock_config(void);
 #include "power.h"
 #include "charge_screen.h"
 #include "redraw_gate.h"
+#include "drawstat.h"
 #include "scope_mask.h"
 #include "display_trace.h"
 
@@ -438,6 +439,9 @@ static uint32_t scope_live_epoch(const scope_state_t *s)
                             | (uint32_t)(uint16_t)s->ch1.position);
     h = redraw_epoch_mix(h, (uint32_t)(uint16_t)s->ch2.position);
     h = redraw_epoch_mix(h, scope_scale_epoch(s));
+    /* The trigger status chip (F05) changes without a key press or a new
+     * record: NORMAL goes to Wait when nothing has fired lately. */
+    h = redraw_epoch_mix(h, (uint32_t)fpga_acq_trigger_state());
     return h;
 }
 
@@ -479,7 +483,27 @@ static bool scope_incremental_available(const scope_state_t *s)
 
 /* Single scope render entry point, shared by the queue commands and the
  * periodic path so both always pick the same renderer for a given view. */
+static void scope_render_inner(uint32_t frame, redraw_action_t action);
+
+/* Every scope paint, timed by kind (drawstat.h, `ui drawstat`). */
 static void scope_render(uint32_t frame, redraw_action_t action)
+{
+    drawstat_kind_t k = DS_TIME_FULL;
+#ifdef FEATURE_FFT
+    if      (scope_view == SCOPE_VIEW_FFT)       k = DS_FFT;
+    else if (scope_view == SCOPE_VIEW_SPLIT)     k = DS_SPLIT;
+    else if (scope_view == SCOPE_VIEW_WATERFALL) k = DS_WATERFALL;
+    else if (scope_view == SCOPE_VIEW_XY)        k = DS_XY;
+    else
+#endif
+    if (action == REDRAW_INCREMENTAL)            k = DS_TIME_LIVE;
+    drawstat_mark_t m;
+    drawstat_begin(&m);
+    scope_render_inner(frame, action);
+    drawstat_end(k, &m);
+}
+
+static void scope_render_inner(uint32_t frame, redraw_action_t action)
 {
     (void)action;
 
@@ -647,6 +671,8 @@ static void vDisplayTask(void *pvParameters)
                  * comparison cannot see that, so gating here would strand
                  * the overlay on screen. Screens that want cheap,
                  * gate-able repaints send their own DCMD_DRAW_* instead. */
+                drawstat_mark_t ra_mark;
+                drawstat_begin(&ra_mark);
                 lcd_clear(COLOR_BLACK);
                 status_bar_invalidate();
                 draw_status_bar();
@@ -660,6 +686,7 @@ static void vDisplayTask(void *pvParameters)
                                      scope_ui_epoch(scope_state_get()),
                                      scope_live_epoch(scope_state_get()),
                                      frame, REDRAW_FULL);
+                    drawstat_end(DS_REDRAW_ALL, &ra_mark);   /* scope only */
                 } else if (current_mode == MODE_MULTIMETER) {
                     meter_screen_invalidate();
                     draw_meter_screen();
@@ -866,7 +893,10 @@ static void vDisplayTask(void *pvParameters)
                     && (frame - scope_entered_frame) >= 10
                     && (gen & 1u) == 0u && gen != g_badge_gen
                     && fpga_data_ready() && !scope_popup_active()) {
+                    drawstat_mark_t sm;
+                    drawstat_begin(&sm);
                     scope_ui_badges_refresh();
+                    drawstat_end(DS_STRIP, &sm);
                     g_badge_gen = gen;
                 }
             }
@@ -939,7 +969,8 @@ static void vDisplayTask(void *pvParameters)
                 /* X-Y draws its own phosphor decay every frame, so it must
                  * tick at the fast floor (200 ms) rather than the 1 s anim
                  * cadence — otherwise the trail fades in visible 1 s steps. */
-                q.animating        = !scope_acquisition_ready() || persist_enabled
+                q.animating        = (SCOPE_DEMO_REACHABLE && !scope_acquisition_ready())
+                                     || persist_enabled
                                      || scope_view == SCOPE_VIEW_XY;
                 q.full_min_frames  = SCOPE_FULL_MIN_FRAMES;
                 q.anim_tick_frames = (scope_view == SCOPE_VIEW_XY)
@@ -1126,10 +1157,6 @@ static void vInputTask(void *pvParameters)
     }
 }
 
-/* Bench/test injection: post a press into the SAME queue the TMR3 key scan
- * feeds, so everything downstream of the physical scan (the 15/15 matrix is
- * hardware-confirmed) runs exactly as for a real press. Used by the shell's
- * `btn` command; returns false if the queue is full or not yet created. */
 /* scope_cal's probe source: the channel's probe setting as a factor. */
 static float probe_factor_from_state(uint8_t ch)
 {
@@ -1138,10 +1165,25 @@ static float probe_factor_from_state(uint8_t ch)
     return (c->probe == PROBE_10X) ? 10.0f : 1.0f;
 }
 
+/* Bench/test injection: post a press into the SAME queue the TMR3 key scan
+ * feeds, so everything downstream of the physical scan (the 15/15 matrix is
+ * hardware-confirmed) runs exactly as for a real press. Used by the shell's
+ * `btn` command; returns false if the queue is full or not yet created. */
 bool input_inject_button(button_id_t b)
 {
     if (xInputQueue == NULL) return false;
     return xQueueSend(xInputQueue, &b, 0) == pdTRUE;
+}
+
+/* The full repaint a MODE press ends with, for code that changes
+ * current_mode some other way (the shell's `mode`). Without it the status
+ * bar is never cleared: it only clears itself after status_bar_invalidate(),
+ * and the scope's readout stayed under "METER". */
+bool ui_request_redraw_all(void)
+{
+    uint8_t cmd = DCMD_REDRAW_ALL;
+    if (xDisplayQueue == NULL) return false;
+    return xQueueSend(xDisplayQueue, &cmd, 0) == pdTRUE;
 }
 
 /*
@@ -1445,7 +1487,7 @@ int main(void)
      *     FPGA config sequence right above it is bench-validated and fragile.
      *     Keeping it downstream leaves that sequence's electrical environment
      *     exactly as it was validated.
-     * And BEFORE the fpga_set_meter_mode(meter_submode) call below, which
+     * And BEFORE the fpga_request_meter_mode(meter_submode) call below, which
      * consumes the restored meter submode, and before the display task exists. */
     settings_store_init();
 
@@ -1489,6 +1531,7 @@ int main(void)
 
     /* Create tasks */
     xTaskCreate(vDisplayTask, "display", DISPLAY_TASK_STACK_WORDS, NULL, 1, &xDisplayTaskHandle);
+    drawstat_watch(xDisplayTaskHandle);      /* `ui drawstat` away column */
     xTaskCreate(vInputTask,   "key",     384, NULL, 4, &xInputTaskHandle);
 
     /* Register tasks with health monitor */
@@ -1507,18 +1550,17 @@ int main(void)
     meter_autoselect_create_task();
 
     if (current_mode == MODE_MULTIMETER) {
-#if FPGA_WARM_HANDOFF_TEST
-        /* As the mode key does it (input_handler.c enter_mode): the meter
-         * poll task runs the transition once the scheduler is up, and the
-         * display task's first pass raises PC11 and USART2. Run inline here
-         * it could not work: these builds keep USART2 off until meter entry,
-         * and the queue creates above already raised BASEPRI, which masks
-         * the USART2 IRQ until the scheduler starts, so the SoC wake would
-         * sit out its timeout with nothing received. */
+        /* As the mode key does it (input_handler.c, BTN_MENU): the meter
+         * poll task runs the transition once the scheduler is up. It cannot
+         * run inline here in any build: the queue and task creates above
+         * leave BASEPRI at configMAX_SYSCALL_INTERRUPT_PRIORITY until the
+         * scheduler starts, which masks the USART2 IRQ (priority 5), so the
+         * meter SoC's wake would sit out FPGA_METER_SOC_WAKE_TIMEOUT_MS with
+         * nothing received. The coldtrace images have requested it this way
+         * since #119; the plain build still ran it inline until #128. In the
+         * coldtrace images the display task's first pass also raises PC11
+         * and USART2, which those builds keep off until meter entry. */
         fpga_request_meter_mode(meter_submode);
-#else
-        fpga_set_meter_mode(meter_submode);
-#endif
     } else {
         fpga_enter_scope_mode();
     }
