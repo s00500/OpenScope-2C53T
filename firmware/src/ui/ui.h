@@ -163,7 +163,9 @@ bool ui_request_redraw_all(void);
 /* Where the trigger point landed in the last drawn window (column, -1 = free
  * run) and how it was found (0 none, 1 soft midline, 2 hardware level
  * crossing of a time-ordered record). */
-int16_t scope_ui_trig_x_actual(void);
+int32_t scope_ui_trig_x_actual(void);
+/* Over any scope view while fpga_wrong_design(): what is wrong, what to do. */
+void    draw_fpga_design_notice(void);
 /* Repaint the mask pass/fail readout slot (badge row 2) -- main.c calls it
  * when scope_mask_epoch() moves. */
 void scope_ui_mask_slot_refresh(void);
@@ -194,6 +196,7 @@ move_mode_t scope_move_mode_now(void);
 
 /* status_bar.c */
 void draw_status_bar(void);
+void draw_gen_sign(void);
 void status_bar_invalidate(void);
 void draw_info_bar(void);
 void draw_splash(void);

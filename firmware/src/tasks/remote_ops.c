@@ -186,7 +186,7 @@ void remote_state(esp_state_writer_t *w)
     esp_state_put_int(w, ESP_KEY_TRIG_EDGE,   (int32_t)ss->trigger.edge);
     esp_state_put_int(w, ESP_KEY_TRIG_SOURCE, (int32_t)ss->trigger.source);
     esp_state_put_int(w, ESP_KEY_TRIG_LEVEL,  (int32_t)ss->trigger.level);
-    esp_state_put_int(w, ESP_KEY_TRIG_X,      (int32_t)ss->trig_x);
+    esp_state_put_int(w, ESP_KEY_TRIG_X,      scope_trig_x());
     esp_state_put_int(w, ESP_KEY_TRIG_CODE,   (int32_t)fpga_acq_trig_code_get());
     esp_state_put_int(w, ESP_KEY_ACTIVE_CH,   (int32_t)active_channel);
     /* The level in volts the LCD's "Trig" popup shows (EXP-89); absent while
@@ -405,7 +405,7 @@ static esp_apply_result_t apply_param(uint8_t key, const esp_value_t *v)
     }
     case ESP_KEY_TRIG_X:
         if (!in_range(i, 8, 312)) return ESP_APPLY_BAD_ARG;
-        ss->trig_x = (int16_t)i;
+        scope_trig_x_set((int32_t)i);
         return ESP_APPLY_OK;
     case ESP_KEY_ACTIVE_CH:
         if (!is_bool(i)) return ESP_APPLY_BAD_ARG;

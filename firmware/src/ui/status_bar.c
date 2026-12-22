@@ -18,6 +18,18 @@
 /* Track whether status bar has been drawn once (first draw needs full clear) */
 static uint8_t status_bar_drawn = 0;
 
+/* The generator keeps playing when you leave its screen, so every screen says
+ * when it is on (main's #165): "GEN" between the mode name and "2C53T". This
+ * fork's top bar is the same on every screen, so one place. */
+void draw_gen_sign(void)
+{
+    const theme_t *th = theme_get();
+    const bool on = siggen_get_config()->output_enabled;
+    font_draw_string_box(200, 2, 26, on ? "GEN" : "", th->background,
+                         on ? th->highlight : th->status_bar_bg,
+                         &font_small, FONT_ALIGN_CENTER);
+}
+
 /* Draw the top status bar */
 void draw_status_bar(void)
 {
@@ -59,6 +71,7 @@ void draw_status_bar(void)
                                    bat_color, th->status_bar_bg, &font_small);
         }
     }
+    draw_gen_sign();        /* after the battery: " LOW" starts 3 px before it */
 
     /* Auto-shutdown at critical battery — protect the LiPo cell */
     if (battery_is_critical()) {

@@ -386,6 +386,7 @@ typedef struct {
     volatile uint32_t acq_edge_unknown;    /* edge filter: not classifiable -> committed unfiltered */
     volatile uint32_t acq_edge_starved;    /* edge filter: other edge, shown as free-run (AUTO, nothing for a budget); not in dropped */
     volatile uint32_t acq_single_discards; /* SINGLE: first read after an arm, held from before it (2026-12-16) */
+    volatile uint32_t acq_forced;          /* AUTO: whole records without a trigger (own design acq_force.h, stock's acq_seek.h) */
     volatile uint32_t acq_held_dropped;    /* handovers on the first read after a hold (STOP, SINGLE, mask): stale, not shown */
     volatile uint32_t pc0_edges;           /* PC0 (data-ready) falling edges via EXINT0.
                                             * One per fresh ready event — the instrument
@@ -673,6 +674,11 @@ uint32_t fpga_cfg_status_word(void);
  * acq_opphase_trusted() (dsp/acq_gate.h) on the post-upload IDCODE and
  * STATUS reads. The acquisition task and the shell's status both ask here. */
 bool fpga_opphase_trusted(void);
+
+/* The FPGA is running another design than the one this build uploaded: it was
+ * not powered off in between (acq_foreign_step()). No record is published
+ * while true. Always false on a build with stock's bitstream. */
+bool fpga_wrong_design(void);
 
 /* ═══════════════════════════════════════════════════════════════════
  * API
@@ -1105,6 +1111,10 @@ uint32_t fpga_usart_baudr(void);
  * (1=CH1, 2=CH2, 3=BOTH) is a 2-bit code on PC1/PC2, NOT just SPI3 op 0x02;
  * leaving those pins floating routes CH1 into both converters. */
 void    fpga_set_channel_mask(uint8_t mask);
+/* Set PC1/PC2 from scope_state's channel enables: call after changing them. */
+void    fpga_apply_channel_routing(void);
+/* The routing as the pins read now, in words (not what was last written). */
+const char *fpga_channel_routing_read(void);
 void    fpga_set_meter_mux(bool enable);
 extern volatile bool fpga_meter_needs_activation;
 
@@ -1136,6 +1146,45 @@ void fpga_acq_single_rearm(void);
  * same value as fpga_acq_trig_src_code_get(); main's name for it). The
  * setter is fpga_apply_trigger_source(void) below, from scope_state. */
 uint8_t fpga_acq_trig_source_get(void);
+/* Edge-select register 0x09 of our own bitstream (M66) as last written;
+ * -1 on builds whose bitstream has none. */
+int16_t fpga_acq_hw_edge_get(void);
+/* Peak detect, our own bitstream only (M67, reg 0x0A bit 0): each pair of
+ * samples is the min and max of every ADC sample in its interval. The setter
+ * returns false on a build whose bitstream cannot do it. _active() is what the
+ * FPGA was last told, not the request. */
+bool    fpga_acq_peak_set(bool on);
+/* The acquire mode: plain, peak detect, or averaging (M69, reg 0x0A bit 2: a
+ * sample is the mean of 64 to 4096 ADC samples). Averaging runs in every view. */
+typedef enum { FPGA_ACQ_PLAIN = 0, FPGA_ACQ_PEAK, FPGA_ACQ_AVERAGE, FPGA_ACQ_MODES } fpga_acquire_t;
+bool            fpga_acq_mode_set(fpga_acquire_t m);   /* false: not with this bitstream */
+fpga_acquire_t fpga_acq_mode_requested(void);
+bool            fpga_acq_mode_possible(fpga_acquire_t m);   /* at the timebase in force */
+fpga_acquire_t fpga_acq_mode_active(void);             /* what the FPGA was last told */
+/* The fractions (dsp/avg_sample.h) that go with p, a pointer into the CH1 or
+ * CH2 record, or NULL when the record in the buffers was not averaged. */
+const volatile int8_t *fpga_acq_frac(const volatile uint8_t *p);
+bool    fpga_acq_peak_active(void);
+/* The request (it takes effect in the time view only: FFT and X-Y need evenly
+ * spaced samples), whether this build can do it at all, and the format of the
+ * record now in the CH1/CH2 buffers. Readouts must ask about the RECORD: a
+ * paused screen keeps a peak record after the setting has changed. */
+bool    fpga_acq_peak_requested(void);
+bool    fpga_acq_peak_supported(void);
+bool    fpga_acq_record_peak(void);
+/* Index of the hardware trigger in a time-ordered record, or -1:
+ * trig_edge_anchor(), except in peak detect, where it is 512 by construction
+ * and a min/max record has no single crossing to search for. */
+int     fpga_acq_trig_anchor(const volatile uint8_t *rec, bool rising);
+/* The same for a trigger that may lie outside the record: false = none found,
+ * else *idx, negative when the record starts after the trigger (M68). */
+bool    fpga_acq_trig_index(const volatile uint8_t *rec, bool rising, int32_t *idx);
+/* Trigger position, our own bitstream only (M68, reg 0x0B): whether this build
+ * can record a trigger that is off the screen, and the samples from the trigger
+ * to the end of the record the FPGA was last told (-1 = never). The position
+ * itself is scope_state's (scope_trig_x()); the acquisition task applies it. */
+bool    fpga_acq_pos_supported(void);
+int32_t fpga_acq_pos_samples_after(void);
 
 /* Stock's acquisition GATE: in AUTO, refuse to read without a data-ready
  * edge instead of free-running across the engine's write pointer (EXP-29
@@ -1165,14 +1214,16 @@ uint8_t fpga_acq_trig_src_code_get(void);
 /* Channel on/off -> converter routing (PC1/PC2 mask); moves a trigger source
  * off a switched-off channel. false = both off, refused, nothing changed. */
 bool    fpga_apply_channel_enables(void);
+/* The same in 1/16 ADC codes (trig_level.h); stores it in scope_state too, but
+ * only if it was written. Stock's FPGA design gets the nearest whole code. */
+bool    fpga_apply_trigger_q4(int32_t q4);
+int32_t fpga_acq_trig_q4_get(void);
+bool    fpga_acq_fine_level(void);      /* levels between two codes mean something now */
 bool    fpga_acq_auto_wait_is_override(void);
 void     fpga_acq_pair_gap_set(uint16_t ms);
 void     fpga_acq_post_edge_set(uint16_t ms);
 uint16_t fpga_acq_post_edge_get(void);
 bool     fpga_acq_post_edge_is_override(void);
-/* EXP-76: the acq task's sleeps wake for a park request (default on). */
-void     fpga_acq_park_wake_set(bool on);
-bool     fpga_acq_park_wake_get(void);
 /* EXP-50: delay from the PC0 edge to the read of the HELD record (committed),
  * derived fill + 30 ms; the arming read follows at fpga_acq_post_edge_get(). */
 void     fpga_acq_poll_gap_set(uint16_t ms);   /* EXP-54: poll cadence, ms (0 -> 30) */
@@ -1190,6 +1241,8 @@ uint16_t fpga_holdlog_count(void);
 bool     fpga_holdlog_get(uint16_t i, fpga_holdlog_ent_t *out);
 void     fpga_acq_auto_live_set(bool on);
 bool     fpga_acq_auto_live_get(void);
+void     fpga_acq_seek_set(bool on);        /* acq_seek.h */
+bool     fpga_acq_seek_get(void);
 void     fpga_acq_edge_filter_set(bool on);    /* MCU-side trigger edge filter (EXP-55 follow-up) */
 bool     fpga_acq_edge_filter_get(void);
 /* true when the latest committed record was un-rotated at its seam, so the

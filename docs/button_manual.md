@@ -98,7 +98,10 @@ cursors stay on screen, and switching the cursors off returns the arrows to
 Scale. Clearing the mask does the same for Mask.
 
 Position and the trigger point move half a grid division per press (13 rows,
-16 columns); the popup shows the offset in divisions. The vertical position
+16 columns); the popup shows the offset in divisions. With our own FPGA design
+(`make guest-ownfpga-coldtrace`) the trigger point goes on past either screen
+edge in growing steps; the popup then gives the time from the trigger to the
+middle of the screen, and the marker sits at the edge the trigger is beyond. The vertical position
 is a display offset, applied to the trace, the trigger level line, the mask
 bounds and the channel's "1"/"2" flag together, up to 5 divisions either way.
 With both channels on, each starts in its own half of the screen, but a moved

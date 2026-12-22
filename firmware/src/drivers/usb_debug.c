@@ -60,6 +60,8 @@
 #include "../ui/scope_freq.h"
 #include "../ui/scope_measure.h"
 #include "../ui/scope_timebase.h"
+#include "../dsp/trig_pos.h"
+#include "../dsp/trig_level.h"
 #include "../ui/scope_mask.h"
 #include "../ui/scope_record.h"
 #include "../ui/meter_voltage_wave.h"
@@ -273,6 +275,48 @@ bool usb_debug_connected(void)
     return usbd_connect_state_get(&usb_core_dev) == USB_CONN_STATE_CONFIGURED;
 #endif
 }
+
+/* Raw CDC for the pre-scheduler backup image (usb_debug.h). No FreeRTOS calls:
+ * waits are spins that feed the watchdog. */
+#ifndef EMULATOR_BUILD
+#define USB_RAW_POLL_US       50u
+#define USB_RAW_TIMEOUT_POLLS (1000000u / USB_RAW_POLL_US)
+
+void usb_debug_raw_attach(void)
+{
+    usbd_disconnect(&usb_core_dev);
+    usb_delay_ms(50);
+    usbd_connect(&usb_core_dev);
+}
+
+uint16_t usb_debug_raw_read(uint8_t *buf)
+{
+    return usb_debug_connected() ? usb_vcp_get_rxdata(&usb_core_dev, buf) : 0;
+}
+
+bool usb_debug_raw_write(const uint8_t *data, uint32_t len)
+{
+    while (len > 0) {
+        uint16_t chunk = (len > USBD_CDC_IN_MAXPACKET_SIZE) ?
+                         USBD_CDC_IN_MAXPACKET_SIZE : (uint16_t)len;
+        uint32_t polls = 0;
+
+        for (;;) {
+            if (!usb_debug_connected()) return false;
+            if (s_usb.dtr_opened && !s_usb.dtr) return false;   /* port closed */
+            cdc_struct_type *pcdc = (cdc_struct_type *)usb_core_dev.class_handler->pdata;
+            if (pcdc->g_tx_completed) break;
+            if (++polls > USB_RAW_TIMEOUT_POLLS) return false;
+            wdt_counter_reload();
+            usb_delay_us(USB_RAW_POLL_US);
+        }
+        if (usb_vcp_send_data(&usb_core_dev, (uint8_t *)data, chunk) != SUCCESS) return false;
+        data += chunk;
+        len -= chunk;
+    }
+    return true;
+}
+#endif
 
 /* USB CDC half of the console output (also the remote protocol's writer). */
 static void cdc_send_bytes(const uint8_t *data, uint16_t len)
@@ -852,20 +896,24 @@ static void cmd_status(void)
     usb_debug_printf(
         "PC0 edges: %lu\r\n"
         "acq latency: %lu ms (strobe -> commit, last cycle); poll reads before it: %lu (total %lu)\r\n"
-        "acq edge filter: %s  kept %lu  dropped %lu  unclassified %lu  shown-in-AUTO %lu\r\n"
-        "acq held records dropped after RUN/SINGLE/mask resume: %lu\r\n"
-        "acq rotation: %ld samples (seam of the last strobed record; -1 = none)\r\n"
-        "acq hdr CH1: %02X %02X %02X  CH2: %02X %02X %02X\r\n",
+        "acq edge filter: %s  kept %lu  dropped %lu  unclassified %lu  shown-in-AUTO %lu\r\n",
         (unsigned long)fpga.pc0_edges,
         (unsigned long)fpga.acq_last_latency_ms, (unsigned long)fpga.acq_polls_last, (unsigned long)fpga.acq_poll_reads,
         fpga_acq_edge_filter_get() ? "ON" : "OFF", (unsigned long)fpga.acq_edge_kept,
         (unsigned long)fpga.acq_edge_dropped, (unsigned long)fpga.acq_edge_unknown,
-        (unsigned long)fpga.acq_edge_starved,
-        (unsigned long)fpga.acq_held_dropped,
+        (unsigned long)fpga.acq_edge_starved);
+    /* A second print: one is cut off at 255 characters, and the last lines were. */
+    usb_debug_printf(
+        "acq held records dropped after RUN/SINGLE/mask resume: %lu\r\n"
+        "acq records made on request (AUTO, no trigger): %lu\r\n"
+        "acq rotation: %ld samples (seam of the last strobed record; -1 = none)\r\n"
+        "acq hdr CH1: %02X %02X %02X  CH2: %02X %02X %02X\r\n",
+        (unsigned long)fpga.acq_held_dropped, (unsigned long)fpga.acq_forced,
         (long)fpga.acq_last_rot,
         fpga.acq_hdr_ch1[0], fpga.acq_hdr_ch1[1], fpga.acq_hdr_ch1[2],
         fpga.acq_hdr_ch2[0], fpga.acq_hdr_ch2[1], fpga.acq_hdr_ch2[2]
     );
+    usb_debug_printf("channel routing: %s\r\n", fpga_channel_routing_read());
     usb_print_last_tx_frame();
     usb_print_recent_tx_frames();
 
@@ -1012,6 +1060,11 @@ static void cmd_status(void)
                 : (done && sr != 0xFFFFFFFFu)
                     ? "configured by this upload (DONE_FINAL set, port still answers)"
                     : "NOT configured (port still answers, no DONE_FINAL)");
+
+            if (fpga_acq_pos_supported())     /* builds with our own bitstream */
+                usb_debug_printf("FPGA design in use: %s\r\n", fpga_wrong_design()
+                    ? "NOT ours -- power the FPGA off (switch off, unplug USB until dark)"
+                    : fpga_data_ready() ? "ours (signs every read)" : "not read yet");
 
             /* Whether the acquisition gate's third term (dsp/acq_gate.h) is in
              * force: the same call fpga.c makes per frame. Its own short print,
@@ -2761,21 +2814,6 @@ static void cmd_fpga_postedge(const char *args)
                      fpga_acq_rate_idx_get());
 }
 
-/* `fpga parkwake [on|off]` (EXP-76): whether the acq task's post-edge and
- * poll sleeps wake for a park request. Off = the historical plain delay,
- * under which a setting change inside a long sleep (0x13/0x14) is refused. */
-static void cmd_fpga_parkwake(const char *args)
-{
-    while (*args == ' ') args++;
-    if (*args) {
-        if      (strncmp(args, "on",  2) == 0) fpga_acq_park_wake_set(true);
-        else if (strncmp(args, "off", 3) == 0) fpga_acq_park_wake_set(false);
-        else { usb_send_str("usage: fpga parkwake [on|off]\r\n"); return; }
-    }
-    usb_debug_printf("acq park wake %s (poll start now %u ms after a handover)\r\n",
-                     fpga_acq_park_wake_get() ? "ON" : "OFF", (unsigned)fpga_acq_post_edge_get());
-}
-
 /* `fpga pollgap [ms]` — poll cadence after the poll start (EXP-54). */
 static void cmd_fpga_pollgap(const char *args)
 {
@@ -2802,6 +2840,16 @@ static void cmd_fpga_autolive(const char *args)
     usb_debug_printf("acq AUTO live %s\r\n", fpga_acq_auto_live_get() ? "ON (every roll read once untriggered)" : "OFF (one roll read per budget)");
 }
 
+/* `fpga autoseek [on|off]` -- acq_seek.h: whole records in AUTO without a
+ * trigger, on stock's design. */
+static void cmd_fpga_autoseek(const char *args)
+{
+    while (*args == ' ') args++;
+    if (strncmp(args, "on", 2) == 0) fpga_acq_seek_set(true);
+    else if (strncmp(args, "off", 3) == 0) fpga_acq_seek_set(false);
+    usb_debug_printf("acq AUTO seek %s\r\n", fpga_acq_seek_get() ? "ON (whole records without a trigger)" : "OFF (the memory as read)");
+}
+
 /* `fpga holdlog [on|off]` -- EXP-72: per-handover interval log, recorded by
  * the acq task (no shell traffic in the window). No argument dumps it. */
 static void cmd_fpga_holdlog(const char *args)
@@ -2819,20 +2867,32 @@ static void cmd_fpga_holdlog(const char *args)
         usb_debug_printf("hl %u %u %u\r\n", (unsigned)e.dt_ms, (unsigned)e.polls, (unsigned)e.edges);
 }
 
-/* `fpga scope hpos [8..312]` — the screen column for the trigger point (the
- * same field MOVE -> Position -> LEFT/RIGHT sets). */
+/* `fpga scope hpos [column]` — the screen column for the trigger point (the
+ * same field MOVE -> Position -> LEFT/RIGHT sets). 8..312, and with our own FPGA
+ * design also off the screen: trig_pos.h. */
 static void cmd_fpga_scope_hpos(const char *args)
 {
     while (*args == ' ') args++;
-    scope_state_t *ss = scope_state_get();
     if (*args) {
         uint32_t v = 0;
-        if (parse_int(args, &v) != 0 || v < 8u || v > 312u) { usb_send_str("usage: fpga scope hpos [8..312]\r\n"); return; }
-        ss->trig_x = (int16_t)v;
+        const bool neg = (*args == '-');
+        const bool ok = parse_int(args + (neg ? 1 : 0), &v) == 0 && v <= 100000u;
+        const int32_t tx = neg ? -(int32_t)v : (int32_t)v;
+        if (!ok || tx != trig_pos_clamp(tx, fpga_acq_pos_supported())) {
+            usb_debug_printf("usage: fpga scope hpos [%ld..%ld]\r\n",
+                             (long)trig_pos_clamp(-100000, fpga_acq_pos_supported()),
+                             (long)trig_pos_clamp(100000, fpga_acq_pos_supported()));
+            return;
+        }
+        scope_trig_x_set(tx);
     }
     usb_debug_printf("trigger position: asked column %d; last window landed at %d (anchor %s)\r\n",
-                     (int)ss->trig_x, (int)scope_ui_trig_x_actual(),
+                     (int)scope_trig_x(), (int)scope_ui_trig_x_actual(),
                      scope_ui_trig_anchor() == 2 ? "hardware" : scope_ui_trig_anchor() == 1 ? "soft" : "none");
+    char lb[24];
+    trig_pos_label(scope_trig_x(), scope_timebase_seconds_per_sample(scope_state_get()->timebase_idx), lb, sizeof lb);
+    usb_debug_printf("mid-screen: %s; FPGA records %ld samples from the trigger on\r\n", lb,
+                     (long)(fpga_acq_pos_samples_after() < 0 ? 512 : fpga_acq_pos_samples_after()));
 }
 
 /* `fpga scope edge [rising|falling]` — the same field Settings -> Trigger Edge
@@ -2848,6 +2908,38 @@ static void cmd_fpga_scope_edge(const char *args)
     }
     usb_debug_printf("trigger edge %s (edge filter %s)\r\n", trigger_edge_labels[ss->trigger.edge],
                      fpga_acq_edge_filter_get() ? "ON" : "OFF");
+    if (fpga_acq_hw_edge_get() >= 0)         /* written by the acq task at its next read */
+        usb_debug_printf("FPGA edge select: reg 09 = %02X\r\n", (unsigned)fpga_acq_hw_edge_get());
+}
+
+/* `fpga scope peak [on|off]` -- peak detect (our own bitstream, M67). */
+static void cmd_fpga_scope_peak(const char *args)
+{
+    while (*args == ' ') args++;
+    if (*args) {
+        bool on = (strncmp(args, "on", 2) == 0);
+        if (!on && strncmp(args, "off", 3) != 0) { usb_send_str("usage: fpga scope peak [on|off]\r\n"); return; }
+        if (!fpga_acq_peak_set(on)) { usb_send_str("peak detect: this build's FPGA bitstream has none\r\n"); return; }
+        for (int i = 0; i < 100 && fpga_acq_peak_active() != on; i++) vTaskDelay(pdMS_TO_TICKS(10));
+    }
+    usb_debug_printf("peak detect %s in the FPGA%s\r\n", fpga_acq_peak_active() ? "ON" : "OFF",
+                     fpga_acq_peak_requested() && !fpga_acq_peak_active()
+                         ? " (requested; it runs in the time view, while not paused)" : "");
+}
+
+/* `fpga scope acquire [normal|peak|average]` -- the Acquire key (M69). */
+static void cmd_fpga_scope_acquire(const char *args)
+{
+    static const char *const name[FPGA_ACQ_MODES] = { "normal", "peak", "average" };
+    while (*args == ' ') args++;
+    if (*args) {
+        unsigned m = 0;
+        while (m < FPGA_ACQ_MODES && strncmp(args, name[m], strlen(name[m])) != 0) m++;
+        if (m == FPGA_ACQ_MODES) { usb_send_str("usage: fpga scope acquire [normal|peak|average]\r\n"); return; }
+        if (!fpga_acq_mode_set((fpga_acquire_t)m)) { usb_send_str("acquire: this build's FPGA bitstream has one mode\r\n"); return; }
+        for (int i = 0; i < 100 && fpga_acq_mode_active() != (fpga_acquire_t)m; i++) vTaskDelay(pdMS_TO_TICKS(10));
+    }
+    usb_debug_printf("acquire: asked %s, FPGA %s\r\n", name[fpga_acq_mode_requested()], name[fpga_acq_mode_active()]);
 }
 
 /* `fpga scope source [ch1|ch2|1|2]` (EXP-86) -- the trigger source:
@@ -2980,18 +3072,32 @@ static void cmd_fpga_scope_level(const char *args)
     while (*args == ' ') args++;
     scope_state_t *ss = scope_state_get();
     if (*args) {
-        int neg = 0; uint32_t lv = 0; const char *p = args;
-        if (*p == '-') { neg = 1; p++; }
-        if (parse_int(p, &lv) != 0 || lv > 100u) {
-            usb_send_str("usage: fpga scope level [-100..100]\r\n"); return;
+        uint32_t lv = 0; const char *p = args;
+        const bool q4 = strncmp(p, "x16 ", 4) == 0, neg = !q4 && *p == '-';
+        p += q4 ? 4 : neg ? 1 : 0;
+        if (parse_int(p, &lv) != 0 || (q4 ? lv < TRIG_LEVEL_Q4_MIN || lv > TRIG_LEVEL_Q4_MAX : lv > 100u)) {
+            usb_send_str("usage: fpga scope level [-100..100 | x16 16..4064]\r\n"); return;
         }
-        ss->trigger.level = neg ? -(int)lv : (int)lv;
-        if (!fpga_apply_trigger_level(ss->trigger.level)) {
+        if (!(q4 ? fpga_apply_trigger_q4((int32_t)lv) : fpga_apply_trigger_level(neg ? -(int)lv : (int)lv))) {
             usb_send_str("acq task would not park — reg 0x08 NOT written\r\n"); return;
         }
     }
-    usb_debug_printf("trigger level %d -> reg 0x08 code 0x%02X in force (boot reconcile wrote 0x%02X)\r\n",
-                     ss->trigger.level, fpga_acq_trig_code_get(), fpga_trigger_reconcile_code());
+    const int32_t q = fpga_acq_trig_q4_get();
+    usb_debug_printf("trigger level %d -> reg 0x08 code 0x%02X in force (boot reconcile wrote 0x%02X); exactly %ld/16\r\n",
+                     ss->trigger.level, fpga_acq_trig_code_get(), fpga_trigger_reconcile_code(), (long)q);
+    /* The two samples either side of the trigger in the record on the screen,
+     * in 1/256 codes: in NORMAL the level lies between them. */
+    const volatile uint8_t *b = fpga_acq_trig_source_get() ? fpga_get_ch2_buf() : fpga_get_ch1_buf();
+    int32_t i = -1;
+    if (b != NULL && fpga_data_ready() && fpga_acq_record_time_ordered() &&
+        fpga_acq_trig_index(b, ss->trigger.edge == TRIG_RISING, &i) && i >= 1 && i < (int32_t)FPGA_ADC_BUF_SIZE) {
+        const uint32_t g = fpga_acq_frame_generation();
+        const volatile int8_t *fr = fpga_acq_frac(b);
+        const int32_t x = ((int32_t)b[i - 1] - (int32_t)FPGA_ADC_OFFSET) * 256 + (fr ? fr[i - 1] : 0);
+        const int32_t y = ((int32_t)b[i] - (int32_t)FPGA_ADC_OFFSET) * 256 + (fr ? fr[i] : 0);
+        if (g == fpga_acq_frame_generation() && !(g & 1u))
+            usb_debug_printf("record %lu: %ld -> %ld /256\r\n", (unsigned long)g, (long)x, (long)y);
+    }
 }
 
 /* `fpga acqgate [on|off]` — stock's PRE-read gate (EXP-29/30). Pairs with
@@ -3518,6 +3624,10 @@ static void cmd_fpga_scope_freq(const char *args)
 
     const volatile uint8_t *ch1 = fpga_get_ch1_buf();
     if (!ch1) { usb_send_str("FPGA not initialized\r\n"); return; }
+    if (fpga_acq_record_peak()) {
+        usb_send_str("peak-detect record (min/max pairs): no frequency is derivable\r\n");
+        return;
+    }
 
     uint32_t answered = 0;
     for (uint32_t i = 0; i < reps; i++) {
@@ -3602,19 +3712,30 @@ static void cmd_fpga_scope_measure(const char *args)
         scope_measure_record((const uint8_t *)ch1, FPGA_ADC_BUF_SIZE, &m1);
         scope_measure_record(ch2 ? (const uint8_t *)ch2 : NULL,
                              ch2 ? FPGA_ADC_BUF_SIZE : 0u, &m2);
+        const int8_t *fr1 = (const int8_t *)fpga_acq_frac(ch1);
+        scope_measure_refine((const uint8_t *)ch1, fr1, FPGA_ADC_BUF_SIZE, &m1);
+        if (ch2) scope_measure_refine((const uint8_t *)ch2, (const int8_t *)fpga_acq_frac(ch2), FPGA_ADC_BUF_SIZE, &m2);
+        const float pp1 = m1.fine ? m1.hi_fine - m1.lo_fine : (float)m1.pp_robust;
+        const float pp2 = m2.fine ? m2.hi_fine - m2.lo_fine : (float)m2.pp_robust;
 
+        /* The badges' rule for a peak-detect record: Vpp only, untrimmed. */
+        const bool pk = fpga_acq_record_peak();
+        if (pk) {
+            m1.pp_robust = m1.pp; m2.pp_robust = m2.pp;
+            m1.period_valid = m1.rise_valid = m1.fall_valid = m1.level_valid = false;
+        }
         char vpp1[12] = "-", vrms1[12] = "-", per[12] = "-", f[16] = "-";
         char vpp2[12] = "-";
         if (k1 > 0.0f && !m1.clipped) {
             snprintf(vpp1, sizeof vpp1, "%lu",
-                     (unsigned long)((float)m1.pp_robust * k1 * 1e6f + 0.5f));
-            snprintf(vrms1, sizeof vrms1, "%lu",
+                     (unsigned long)((pk ? (float)m1.pp : pp1) * k1 * 1e6f + 0.5f));
+            if (!pk) snprintf(vrms1, sizeof vrms1, "%lu",
                      (unsigned long)(m1.ac_rms * k1 * 1e6f + 0.5f));
         }
         if (m1.period_valid)
             snprintf(per, sizeof per, "%lu",
                      (unsigned long)(m1.period_samples * 100.0f + 0.5f));
-        if (tb_ok) {
+        if (tb_ok && !pk) {
             scope_freq_t fr;
             if (scope_freq_estimate((const uint8_t *)ch1, FPGA_ADC_BUF_SIZE,
                                     fs, &fr))
@@ -3623,7 +3744,7 @@ static void cmd_fpga_scope_measure(const char *args)
         }
         if (m2.valid && k2 > 0.0f && !m2.clipped)
             snprintf(vpp2, sizeof vpp2, "%lu",
-                     (unsigned long)((float)m2.pp_robust * k2 * 1e6f + 0.5f));
+                     (unsigned long)((pk ? (float)m2.pp : pp2) * k2 * 1e6f + 0.5f));
 
         /* Edge timing in SAMPLES x100 (M4). "-" when no clean edge was found,
          * same convention as per1. Kept in samples, not seconds: multiply by
@@ -3638,13 +3759,13 @@ static void cmd_fpga_scope_measure(const char *args)
 
         usb_debug_printf("M %2lu pp1=%u ppr1=%u Vpp1_uV=%s Vrms1_uV=%s duty1_pm=%lu "
                          "per1_smp100=%s f1_mHz=%s rise1_smp100=%s fall1_smp100=%s "
-                         "pp2=%u Vpp2_uV=%s clip1=%u clip2=%u\r\n",
+                         "pp2=%u Vpp2_uV=%s clip1=%u clip2=%u peak=%u avg=%u\r\n",
                          (unsigned long)i, (unsigned)m1.pp,
                          (unsigned)m1.pp_robust, vpp1, vrms1,
                          (unsigned long)(m1.level_valid
                                          ? m1.duty_pct * 10.0f + 0.5f : 0.0f),
                          per, f, rise, fall, (unsigned)m2.pp, vpp2,
-                         (unsigned)m1.clipped, (unsigned)m2.clipped);
+                         (unsigned)m1.clipped, (unsigned)m2.clipped, (unsigned)pk, (unsigned)(fr1 != NULL));
         usb_delay_ms(60);
     }
 }
@@ -6134,6 +6255,7 @@ static void cmd_ui_drawstat(const char *args)
     }
 }
 
+
 static void cmd_ui_dump(void)
 {
     meter_autoselect_status_t auto_st;
@@ -8514,6 +8636,7 @@ static void mask_print_cond_diff(uint8_t d)
     if (d & MASK_PF_C_TRIG_LEVEL) usb_send_str(" trig-level");
     if (d & MASK_PF_C_TRIG_EDGE)  usb_send_str(" trig-edge");
     if (d & MASK_PF_C_TRIG_SRC)   usb_send_str(" trig-source");
+    if (d & MASK_PF_C_PEAK)       usb_send_str(" peak-detect");
 }
 
 static void mask_print_status(void)
@@ -8533,9 +8656,9 @@ static void mask_print_status(void)
         usb_send_str("\r\n");
     }
     if (s.state == MASK_PF_READY) {
-        usb_debug_printf("taught under: range %u/%u coupling %u/%u tb 0x%02X trig code %u %s src CH%u  spread %u cnt\r\n",
+        usb_debug_printf("taught under: range %u/%u coupling %u/%u tb 0x%02X trig level %u/16 %s src CH%u  spread %u cnt\r\n",
                          s.cond.range[0], s.cond.range[1], s.cond.coupling[0], s.cond.coupling[1],
-                         s.cond.timebase, s.cond.trig_code, s.cond.trig_edge ? "falling" : "rising",
+                         s.cond.timebase, s.cond.trig_q4, s.cond.trig_edge ? "falling" : "rising",
                          (unsigned)s.cond.trig_src + 1u, (unsigned)s.spread);
     }
     usb_debug_printf("tested %lu  pass %lu  fail %lu  skipped %lu  missed %lu  max-consec-fail %lu\r\n",
@@ -8832,12 +8955,14 @@ static const shell_cmd_t shell_cmds[] = {
           "settings                        Persistence status: bound, load result, writes, failures\r\n"),
     CMD_A("fpga postedge", cmd_fpga_postedge, 0,
           "fpga postedge [ms]              Poll start after a handover, ms (EXP-54; derived fill + 100)\r\n"),
-    CMD_A("fpga parkwake", cmd_fpga_parkwake, 0,
-          "fpga parkwake [on|off]          Acq sleeps wake for a setting change (EXP-76, default on)\r\n"),
     CMD_A("fpga scope hpos", cmd_fpga_scope_hpos, 0,
-          "fpga scope hpos [8..312]        Screen column of the trigger point (default 160)\r\n"),
+          "fpga scope hpos [column]        Screen column of the trigger point (default 160)\r\n"),
     CMD_A("fpga scope coupling", cmd_fpga_scope_coupling, 0,
           "fpga scope coupling             Coupling label vs PD12/PD13 relay pins (read-only)\r\n"),
+    CMD_A("fpga scope acquire", cmd_fpga_scope_acquire, 0,
+          "fpga scope acquire [normal|peak|average]  The Acquire key (own bitstream only)\r\n"),
+    CMD_A("fpga scope peak", cmd_fpga_scope_peak, 0,
+          "fpga scope peak [on|off]        Peak detect: min/max of every ADC sample (own bitstream only)\r\n"),
     CMD_A("fpga scope edge", cmd_fpga_scope_edge, 0,
           "fpga scope edge [rising|falling] Trigger edge (display soft trigger + MCU edge filter)\r\n"),
     CMD_A("fpga scope source", cmd_fpga_scope_source, 0,
@@ -8857,6 +8982,8 @@ static const shell_cmd_t shell_cmds[] = {
           "fpga pollgap [ms]               Poll cadence after the poll start (EXP-54; default 30)\r\n"),
     CMD_A("fpga autolive", cmd_fpga_autolive, 0,
           "fpga autolive [on|off]          AUTO: show every untriggered read (EXP-72)\r\n"),
+    CMD_A("fpga autoseek", cmd_fpga_autoseek, 0,
+          "fpga autoseek [on|off]          AUTO: whole records without a trigger\r\n"),
     CMD_A("fpga holdlog", cmd_fpga_holdlog, 0,
           "fpga holdlog [on|off]           Per-handover interval log (EXP-72); no arg = dump\r\n"),
     CMD_A("fpga holdread", cmd_fpga_holdread, 0,
@@ -8870,7 +8997,7 @@ static const shell_cmd_t shell_cmds[] = {
     CMD_A("fpga scope trigmode", cmd_fpga_scope_trigmode, 0,
           "fpga scope trigmode [auto|normal|single]  Acq wait policy (EXP-43)\r\n"),
     CMD_A("fpga scope level", cmd_fpga_scope_level, 0,
-          "fpga scope level [-100..100]    Digital trigger level -> reg 0x08 code (EXP-41)\r\n"),
+          "fpga scope level [n | x16 n]     Trigger level, -100..100 or in 1/16 ADC codes (reg 0x08)\r\n"),
     CMD_A("fpga scope timebase", cmd_fpga_scope_timebase, 0,
           "fpga scope timebase [code]      Set timebase in BOTH display state and reg 0x01 (hex)\r\n"),
     CMD_A("fpga scope center", cmd_fpga_scope_center, 0,

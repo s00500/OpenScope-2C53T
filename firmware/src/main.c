@@ -370,6 +370,9 @@ static uint32_t scope_ui_epoch(const scope_state_t *s)
      * draws the trace, the bars and badges refresh on their own (MOVE Scale,
      * 2026-11-26). */
     h = redraw_epoch_mix(h, (uint32_t)s->running << 8);
+#ifndef EMULATOR_BUILD
+    h = redraw_epoch_mix(h, (uint32_t)fpga_wrong_design());
+#endif
 
     h = redraw_epoch_mix(h, (uint32_t)s->ch1.enabled
                             | ((uint32_t)s->ch1.coupling << 8)
@@ -434,9 +437,10 @@ static uint32_t scope_live_epoch(const scope_state_t *s)
      * vertical positions: the tag is a chip, the rest is the column stream
      * (the positions through the shared vertical map). */
     h = redraw_epoch_mix(h, (uint32_t)scope_move_mode_now()
-                            | ((uint32_t)(uint16_t)s->trigger.level << 8));
-    h = redraw_epoch_mix(h, ((uint32_t)(uint16_t)s->trig_x << 16)
-                            | (uint32_t)(uint16_t)s->ch1.position);
+                            | ((uint32_t)(uint16_t)s->trigger.level << 8)
+                            | ((uint32_t)s->trigger.fine << 24));
+    h = redraw_epoch_mix(h, (uint32_t)s->trig_x);
+    h = redraw_epoch_mix(h, (uint32_t)(uint16_t)s->ch1.position);
     h = redraw_epoch_mix(h, (uint32_t)(uint16_t)s->ch2.position);
     h = redraw_epoch_mix(h, scope_scale_epoch(s));
     /* The trigger status chip (F05) changes without a key press or a new
@@ -500,6 +504,9 @@ static void scope_render(uint32_t frame, redraw_action_t action)
     drawstat_mark_t m;
     drawstat_begin(&m);
     scope_render_inner(frame, action);
+#ifndef EMULATOR_BUILD
+    if (fpga_wrong_design()) draw_fpga_design_notice();
+#endif
     drawstat_end(k, &m);
 }
 
@@ -988,6 +995,19 @@ static void vDisplayTask(void *pvParameters)
                     if (act == REDRAW_FULL) ui_scope_full_why[3]++;
                     dt_stage(DT_SCOPE_RENDER);
                     scope_render(frame, act);
+                }
+            } else if (scope_popup_active()
+#ifdef FEATURE_FFT
+                       && scope_view == SCOPE_VIEW_TIME
+#endif
+                       ) {
+                /* Stopped, nothing above redraws, and the popup is counted in
+                 * draws: "STOP" used to cover the trace until RUN. Count it
+                 * here, then repaint the held record once, without the box. */
+                scope_popup_overlay_tick();
+                if (!scope_popup_active()) {
+                    scope_render(frame, REDRAW_FULL);    /* keeps the STOP label */
+                    redraw_gate_mark(&scope_gate, scope_ui_epoch(ss_anim), frame, REDRAW_FULL);
                 }
             }
         } else if (current_mode == MODE_SIGNAL_GEN) {

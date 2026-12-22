@@ -81,7 +81,9 @@ typedef struct {
      * record keeps its v3 layout and size: a v3 record (padding zeroed by
      * config_init_defaults, see the zero-init invariant) validates and reads
      * as off, and nobody's saved settings reset. config.c asserts the
-     * offsets; a field anywhere else needs CONFIG_VERSION 4. */
+     * offsets; a field anywhere else needs CONFIG_VERSION 4. Bit 0 is
+     * Debug Info; bits 3..7 hold the trigger level's sixteenths (main put
+     * scope_trigger_fine in this byte; a v3 record reads 0 there too). */
     uint8_t  ui_debug;
     int16_t  scope_trigger_level;
     uint8_t  scope_ch1_coupling; /* 0=DC, 1=AC, 2=GND */

@@ -99,7 +99,7 @@ None new. Constraints:
 - **Trigger menu:** Mode · Edge · Level (arrows set it while the menu is open; press = 50% of the CH1 span, through the same level->code map the register writer uses) · < Back. Fixes U04 (TRIGGER silently toggled cursors).
 - **Measure menu:** Cursors · Mask (teach / cancel / clear) · Stop fail (only while a mask exists) · < Back.
 - **CH1/CH2:** off -> on + menu; on -> menu; again with its menu open -> off (U01). The menu holds Coupling and Probe.
-- **AUTO** stays the mask key in the time view until Autoset (P3) takes it.
+- **AUTO** was the mask key in the time view until 2026-12-21. It is now free for Autoset (P3, #68) and shows "No Autoset yet"; the mask is Measure -> Mask.
 - **Arrows while cursors are on** turns them off: cursors own the arrows, so cycling the focus underneath them changed a label and nothing else (the inert-controls rule the host test enforces).
 - **Host guard (S3, scope tables):** `make test-scope-softkey` links the real tables, bar, state and fonts with stubbed actions: every label has a handler, every press changes something, every label and value fits its cell, Back returns to the main bar, plus the CH-key and arrow-ownership rules. Four deliberate mutations each fail it.
 - **Bench scripts:** `coupling_bench.py` and `mask_bench.py` now drive the menus; `ui dump` reports `scope_menu=` so scripts can back out before pressing CHn (which turns the channel off when its menu is open).
@@ -141,8 +141,8 @@ round. Moved items keep their row, with the date and the reason.
 | Every state change says what happened in a popup, in every mode | Popups were scope-only (F15) | 2026-10-06 |
 | Every screen defaults to a big reading you can see across the bench | As on a bench DMM (see "Prior art") | 2026-10-06 |
 | Redraws never blank first; they draw over the old content | Blank-then-draw flickers (meter 2026-10-06, FFT 2026-12-16) | 2026-10-06 |
-| Scope plot: 168 px, 8 divisions of 21 px, 32 counts a division | Calibration and volts/div labels keep their meaning on any layout | 2026-12-16 |
-| Measurement strip: two rows below the plot, one per channel, four cells each, from three presets | Stats over the trace hid CH2 (U03); presets beat a 30-item picker on four keys | 2026-12-16 |
+| Scope plot: 8 divisions, 32 counts a division, height a multiple of 8 (168 px with the bar and strip shown) | Calibration and volts/div labels keep their meaning on any layout. **The 168 px half moved to Open 2026-12-17** (#146: the bar and strip cost 54 of 240 rows); the multiple-of-8 rule stays decided | 2026-12-16 |
+| Measurement strip: two rows below the plot, one per channel, four cells each, from three presets | Stats over the trace hid CH2 (U03); presets beat a 30-item picker on four keys. **Whether it is always shown moved to Open 2026-12-17** (#146, with the bar) | 2026-12-16 |
 | No Max / Min / Mean until there is a 0 V reference | A gain-only calibration has no zero (F44); +Pk/−Pk from the mean instead | 2026-12-16 |
 | Trigger source and edge share one key (Slope: CH1 ↑ → CH1 ↓ → CH2 ↑ → CH2 ↓) | The Trigger menu has four keys: Mode · Slope · Level · Back | 2026-12-16 |
 | Colours and fonts are chosen through the four themes, not per request | Taste varies; themes let everyone have theirs | 2026-12-16 |
@@ -154,6 +154,7 @@ round. Moved items keep their row, with the date and the reason.
 - Trigger and Measure menus: what did you reach for and not find?
 - FFT and Split views: readable, steady, fast enough?
 - Single, Stop and Run: is it clear which state the scope is in?
+- Screen space (from #146, 2026-12-17): must the bar and strip always be shown? Ideas on the table: auto-hide drawn over a full-height 216 px plot; a Softkeys setting (Always / Auto-hide / Off); a long press on one softkey to toggle. Also: with labels hidden, does the first press act or only show the bar? **Prototype 2026-12-18:** Settings -> Oscilloscope Settings -> Softkeys, with both answers to try (Auto-hide shows first, Off acts at once; `scope_layout.h`, [manual](../../button_manual.md#hiding-the-softkeys)). Still to settle: should the strip hide with the bar, and is 5 s right?
 
 **Parked** (planned, not now)
 

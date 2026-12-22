@@ -76,6 +76,7 @@ void scope_state_init(scope_state_t *s)
     s->trigger.edge   = TRIG_RISING;
     s->trigger.source = TRIG_SRC_CH1;
     s->trigger.level  = 0;
+    s->trigger.fine   = 0;
 
     /* Timebase: 50us/div */
     s->timebase_idx = 12;     /* 50us */
@@ -168,13 +169,6 @@ void scope_adjust_timebase(scope_state_t *s, int direction)
     s->timebase_idx = (uint8_t)idx;
 }
 
-void scope_adjust_trigger_level(scope_state_t *s, int direction)
-{
-    s->trigger.level += direction * 5;
-    if (s->trigger.level < -100) s->trigger.level = -100;
-    if (s->trigger.level > 100) s->trigger.level = 100;
-}
-
 void scope_toggle_running(scope_state_t *s)
 {
     s->running = !s->running;
@@ -195,6 +189,13 @@ void scope_cursor_cycle_mode(void)
     case CURSOR_BOTH:        c->active = CURSOR_SEL_V1; break;
     default:                 c->active = CURSOR_SEL_V1; break;
     }
+}
+
+void scope_cursor_clamp(void)
+{
+    cursor_state_t *c = &g_scope.cursor;
+    if (c->h1_y > CURSOR_SCOPE_BOT) c->h1_y = CURSOR_SCOPE_BOT;
+    if (c->h2_y > CURSOR_SCOPE_BOT) c->h2_y = CURSOR_SCOPE_BOT;
 }
 
 void scope_cursor_next_sel(void)

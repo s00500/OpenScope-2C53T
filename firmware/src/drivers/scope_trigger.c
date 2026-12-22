@@ -44,7 +44,7 @@ static volatile uint8_t  inited = 0;
 
 void scope_trigger_dac_init(void)
 {
-    /* DAC + GPIOA clocks (idempotent with dac_output_init). */
+    /* DAC + GPIOA clocks (dac_output_init() enables them too). */
     crm_periph_clock_enable(CRM_DAC_PERIPH_CLOCK, TRUE);
     crm_periph_clock_enable(CRM_GPIOA_PERIPH_CLOCK, TRUE);
 
@@ -97,7 +97,7 @@ uint16_t scope_trigger_dac_compute(int range, int level)
 void scope_trigger_dac_raw(uint16_t code)
 {
     /* Re-init if the CH1 control bits are not ours — `inited` alone is a
-     * one-shot latch, so if anything (dac_output_start/stop, siggen) has
+     * one-shot latch, so if anything else has
      * re-owned DAC1 since, a bare DHR write would land on a channel that is
      * no longer software-triggered/enabled. Checking the register makes
      * every caller (incl. the warmtest timeout re-arm) self-healing. */

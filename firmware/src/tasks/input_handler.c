@@ -24,6 +24,8 @@
 #include "move_mode.h"
 #include "scope_autoset.h"
 #include "../ui/scope_timebase.h"
+#include "../dsp/trig_pos.h"
+#include "../dsp/trig_level.h"
 #include "signal_gen.h"
 #include "theme.h"
 #include "math_channel.h"
@@ -362,6 +364,16 @@ static void popup_and_redraw(QueueHandle_t q, const char *text)
     send_cmd(q, cmd);
 }
 
+/* Move the trigger one of main's steps (trig_pos.h); pb gets the time from the
+ * trigger to the middle of the screen. Off the screen only with our own FPGA
+ * design. scope_horizontal_key() uses it past the screen edges. */
+static void trig_position_move(int dir, char *pb, size_t n)
+{
+    scope_trig_x_set(trig_pos_step(scope_trig_x(), dir, fpga_acq_pos_supported()));
+    trig_pos_label(scope_trig_x(), scope_timebase_seconds_per_sample(scope_state_get()->timebase_idx),
+                   pb, (uint32_t)n);
+}
+
 /* CH1/CH2: DC <-> AC on the real relay. The label changes only if the relay
  * did (fpga_apply_coupling verifies by readback), so the popup and the info
  * bar can no longer say "AC" over a DC-coupled input -- which they did, on
@@ -500,7 +512,13 @@ static void scope_vertical_key(scope_state_t *ss, int dir, QueueHandle_t dq)
     const move_mode_t m = scope_move_mode_now();
 
     if (m == MOVE_TRIGGER) {
-        scope_adjust_trigger_level(ss, dir);
+        /* Five rows a press, as before main's 1/16-code levels (#155): the
+         * fork keeps its step; fpga_apply_trigger_level() rounds it to the
+         * whole code and clears the sixteenths. */
+        int lv = ss->trigger.level + dir * 5;
+        if (lv < -100) lv = -100;
+        if (lv > 100)  lv = 100;
+        ss->trigger.level = (int16_t)lv;
         /* Through the ONE writer of reg 0x08, so the register, the persisted
          * level and the marker cannot diverge. The popup shows the code the
          * firmware records as in force, not a recomputation: the
@@ -569,11 +587,22 @@ static void scope_horizontal_key(scope_state_t *ss, int dir, QueueHandle_t dq)
     if (m == MOVE_TRIGGER || m == MOVE_POSITION) {
         /* The trigger point (horizontal position), half a division per
          * press. The popup reports where it was ASKED to go; the marker at
-         * the top shows where it actually landed. */
-        ss->trig_x = move_hpos_step(ss->trig_x, dir);
-        char d[12];
-        move_fmt_div(d, sizeof(d), (int)ss->trig_x - (int)(LCD_WIDTH / 2), MOVE_COLS_PER_DIV);
-        snprintf(pb, sizeof(pb), "Trig point %s div", d);
+         * the top shows where it actually landed. With our own FPGA design
+         * (#153) it goes on past the screen edges, in main's growing steps
+         * (trig_pos.h), and the popup gives the time to the trigger. */
+        const int32_t tx = scope_trig_x();
+        const bool wide = fpga_acq_pos_supported();
+        const bool edge = (dir < 0 && tx <= MOVE_HPOS_MIN) || (dir > 0 && tx >= MOVE_HPOS_MAX);
+        if (tx >= MOVE_HPOS_MIN && tx <= MOVE_HPOS_MAX && !(wide && edge))
+            scope_trig_x_set(move_hpos_step((int16_t)tx, dir));
+        else
+            trig_position_move(dir, pb, sizeof(pb));
+        const int32_t nx = scope_trig_x();
+        if (nx >= MOVE_HPOS_MIN && nx <= MOVE_HPOS_MAX) {
+            char d[12];
+            move_fmt_div(d, sizeof(d), (int)nx - (int)(LCD_WIDTH / 2), MOVE_COLS_PER_DIV);
+            snprintf(pb, sizeof(pb), "Trig point %s div", d);
+        }
         scope_show_popup(pb);
         send_cmd(dq, DCMD_SCOPE_LIVE);
         return;
@@ -965,6 +994,7 @@ uint8_t input_handle_button(button_id_t button, QueueHandle_t dq)
                     uint16_t n = fft_live_prepare((const uint8_t *)b,
                                                   FPGA_ADC_BUF_SIZE,
                                                   sbuf, FFT_SIZE);
+                    fft_live_add_frac(sbuf, (const int8_t *)fpga_acq_frac(b), n);
                     if (n > 0)
                         fft_auto_configure(sbuf, n);
                 }

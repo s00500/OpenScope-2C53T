@@ -88,7 +88,10 @@ void settings_store_capture(device_config_t *cfg)
     cfg->scope_trigger_edge    = (uint8_t)ss->trigger.edge;
     cfg->scope_trigger_source  = (uint8_t)ss->trigger.source;
     cfg->scope_trigger_level   = ss->trigger.level;
-    cfg->ui_debug              = ss->debug_info ? 1u : 0u;
+    /* Bit 0 Debug Info; bits 3..7 the trigger level's sixteenths (main's
+     * scope_trigger_fine, which took this same padding byte upstream). */
+    cfg->ui_debug              = (uint8_t)((ss->debug_info ? 1u : 0u) |
+                                           ((ss->trigger.fine & 31u) << 3));
     cfg->scope_autofit         = ss->true_scale ? 0u : 1u;
 
     cfg->theme        = (uint8_t)theme_get_id();
@@ -128,7 +131,8 @@ void settings_store_apply(const device_config_t *cfg)
     ss->trigger.source  = (trigger_source_t)clamp_idx(cfg->scope_trigger_source, TRIG_SRC_COUNT,
                                                       TRIG_SRC_CH1);
     ss->trigger.level   = clamp_level(cfg->scope_trigger_level);
-    ss->debug_info      = (cfg->ui_debug != 0u);
+    ss->debug_info      = (cfg->ui_debug & 1u) != 0u;
+    ss->trigger.fine    = (uint8_t)((cfg->ui_debug >> 3) & 31u);
     ss->true_scale      = (cfg->scope_autofit == 0u);
 
     theme_set((theme_id_t)clamp_idx(cfg->theme, THEME_COUNT, THEME_DARK_BLUE));

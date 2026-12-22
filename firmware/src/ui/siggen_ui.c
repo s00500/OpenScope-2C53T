@@ -91,4 +91,5 @@ void draw_siggen_screen(uint32_t frame)
 
     font_draw_string(label_x, param_y + 114, "PRM:Freq UP/DN:Amp L/R:Duty SEL:Wave OK:On",
                      th->text_secondary, th->background, &font_small);
+    draw_gen_sign();        /* now, not at the status bar's next second */
 }
