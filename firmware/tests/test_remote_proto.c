@@ -143,8 +143,13 @@ static void state_provider(esp_state_writer_t *w)
     esp_state_put_int(w, (uint8_t)(ESP_KEY_CH_BASE(0) + ESP_KEY_CH_POSITION), -39);
     esp_state_put_f32(w, (uint8_t)(ESP_KEY_CH_BASE(1) + ESP_KEY_CH_ZERO), 44.75f);
     esp_state_put_f32(w, ESP_KEY_TRIG_VOLTS, -1.25f);
-    if (state_put_unknown)
+    esp_state_put_int(w, ESP_KEY_TRIG_STATE, 2);
+    if (state_put_unknown) {
         esp_state_put_int(w, 0xEE, 5);
+        /* RESERVED in this fork (main's measurement strip preset): a provider
+         * that tried it would see it dropped, never sent in some other shape. */
+        esp_state_put_int(w, ESP_KEY_READOUT, 1);
+    }
     state_dropped_seen = w->dropped;
 }
 
@@ -822,6 +827,8 @@ static void test_get_state_tlv(void)
         if (v && l == 4) { bits = v[0] | (v[1] << 8) | (v[2] << 16) | ((uint32_t)v[3] << 24); memcpy(&f, &bits, 4); }
         CHECK(v && l == 4 && f == -1.25f, "trig.volts: f32, sign kept");
     }
+    v = tlv_find(p, pl, ESP_KEY_TRIG_STATE, &l);
+    CHECK(v && l == 1 && v[0] == 2, "trig.state: u8 at 0x51");
     CHECK(state_dropped_seen == 0, "nothing dropped for known keys with room");
     CHECK(off == tx_len, "exactly one frame");
 }
@@ -834,8 +841,9 @@ static void test_state_unknown_key_never_on_wire(void)
     route(buf, frame(buf, ESP_CMD_GET_STATE, 0, 0), 0);
     CHECK(take(&off, p, &pl) == ESP_RSP_STATE, "STATE still answered");
     CHECK(tlv_find(p, pl, 0xEE, 0) == NULL, "a key outside the table is not put on the wire");
+    CHECK(tlv_find(p, pl, ESP_KEY_READOUT, 0) == NULL, "nor is a RESERVED key this firmware does not have");
     CHECK(tlv_well_formed(p, pl), "and the rest stays well-formed");
-    CHECK(state_dropped_seen == 1, "the drop is counted");
+    CHECK(state_dropped_seen == 2, "every drop is counted");
 }
 
 static void test_state_writer_respects_capacity(void)
@@ -933,6 +941,13 @@ static void test_set_param_decoding(void)
     route(buf, frame(buf, ESP_CMD_SET_PARAM, q, 3), 0);
     CHECK(param_calls == 1 && param_key_seen == ESP_KEY_CH_BASE(1) + ESP_KEY_CH_POSITION && param_seen.i == -130,
           "CH2 position: i16 sign-extended, passed through");
+
+    reset(); m6_bind(); off = 0;
+    q[0] = ESP_KEY_TRIG_X;                  /* i32: our FPGA design goes to -57184 */
+    q[1] = 0xA0; q[2] = 0x20; q[3] = 0xFF; q[4] = 0xFF;
+    route(buf, frame(buf, ESP_CMD_SET_PARAM, q, 5), 0);
+    CHECK(param_calls == 1 && param_key_seen == ESP_KEY_TRIG_X && param_seen.i == -57184,
+          "i32 below -32768 decoded little-endian");
 }
 
 static void test_set_param_rejections(void)
@@ -966,6 +981,18 @@ static void test_set_param_rejections(void)
     CHECK(take(&off, p, &pl) == ESP_RSP_NAK && p[0] == ESP_ERR_READ_ONLY, "a measured zero is not writable");
 
     off = 0; tx_len = 0;
+    q[0] = ESP_KEY_TRIG_STATE; q[1] = 0;
+    route(buf, frame(buf, ESP_CMD_SET_PARAM, q, 2), 0);
+    CHECK(take(&off, p, &pl) == ESP_RSP_NAK && p[0] == ESP_ERR_READ_ONLY, "the trigger state is reported, not set");
+
+    /* RESERVED here: main's build has it, this one does not. A write is
+     * UNKNOWN_KEY, never decoded as some other key. */
+    off = 0; tx_len = 0;
+    q[0] = ESP_KEY_READOUT; q[1] = 2;
+    route(buf, frame(buf, ESP_CMD_SET_PARAM, q, 2), 0);
+    CHECK(take(&off, p, &pl) == ESP_RSP_NAK && p[0] == ESP_ERR_UNKNOWN_KEY, "reserved readout: UNKNOWN_KEY");
+
+    off = 0; tx_len = 0;
     q[0] = ESP_KEY_TRIG_VOLTS; q[1] = 0; q[2] = 0; q[3] = 0; q[4] = 0;
     route(buf, frame(buf, ESP_CMD_SET_PARAM, q, 5), 0);
     CHECK(take(&off, p, &pl) == ESP_RSP_NAK && p[0] == ESP_ERR_READ_ONLY, "trigger volts are reported, not set (trig.level is)");
@@ -974,6 +1001,11 @@ static void test_set_param_rejections(void)
     q[0] = ESP_KEY_THEME; q[1] = 1; q[2] = 0;
     route(buf, frame(buf, ESP_CMD_SET_PARAM, q, 3), 0);
     CHECK(take(&off, p, &pl) == ESP_RSP_NAK && p[0] == ESP_ERR_BAD_LENGTH, "u8 key with two value bytes: BAD_LENGTH");
+
+    off = 0; tx_len = 0;
+    q[0] = ESP_KEY_TRIG_LEVEL; q[1] = 1;
+    route(buf, frame(buf, ESP_CMD_SET_PARAM, q, 2), 0);
+    CHECK(take(&off, p, &pl) == ESP_RSP_NAK && p[0] == ESP_ERR_BAD_LENGTH, "i16 key with one value byte: BAD_LENGTH");
 
     off = 0; tx_len = 0;
     q[0] = ESP_KEY_SG_FREQ; q[1] = 1;
@@ -1054,6 +1086,7 @@ static void test_key_table_contract(void)
     static const uint8_t ro[] = {
         ESP_KEY_MODE, ESP_KEY_TIMEBASE_HW, ESP_KEY_SAMPLE_RATE, ESP_KEY_RATE_TIER,
         ESP_KEY_COUNTS_PER_DIV, ESP_KEY_TRIG_CODE, ESP_KEY_FRAME_GEN, ESP_KEY_TRIG_VOLTS,
+        ESP_KEY_TRIG_STATE,
     };
     for (size_t i = 0; i < sizeof(ro); i++) {
         CHECK(esp_comm_key_info(ro[i], &type, &rw) && !rw, "measured / derived keys are read-only");
@@ -1068,13 +1101,16 @@ static void test_key_table_contract(void)
     }
     CHECK(esp_comm_key_info(ESP_KEY_TRIG_VOLTS, &type, &rw) && !rw && type == ESP_VT_F32, "trig.volts f32 RO");
     CHECK(esp_comm_key_info(ESP_KEY_TRIG_LEVEL, &type, &rw) && rw && type == ESP_VT_I16, "trig.level i16 RW");
+    CHECK(esp_comm_key_info(ESP_KEY_TRIG_X, &type, &rw) && rw && type == ESP_VT_I32, "trig.x i32 RW");
+    CHECK(esp_comm_key_info(ESP_KEY_TRIG_STATE, &type, &rw) && !rw && type == ESP_VT_U8, "trig.state u8 RO");
+    CHECK(!esp_comm_key_info(ESP_KEY_READOUT, 0, 0), "readout RESERVED: not in this table");
     CHECK(esp_comm_key_info(ESP_KEY_SG_FREQ, &type, &rw) && rw && type == ESP_VT_F32, "sg.freq f32 RW");
     CHECK(esp_comm_key_info(ESP_KEY_SG_OFFSET, &type, &rw) && !rw && type == ESP_VT_F32, "sg.offset f32 RO");
     CHECK(esp_comm_key_info(ESP_KEY_SG_FREQ_ACTUAL, &type, &rw) && !rw && type == ESP_VT_F32, "sg.freq.actual f32 RO");
     CHECK(!esp_comm_key_info(0x00, 0, 0) && !esp_comm_key_info(0xFF, 0, 0), "0x00 and 0xFF are not keys");
     CHECK(esp_comm_vtype_size(ESP_VT_U8) == 1 && esp_comm_vtype_size(ESP_VT_I16) == 2 &&
           esp_comm_vtype_size(ESP_VT_U16) == 2 && esp_comm_vtype_size(ESP_VT_U32) == 4 &&
-          esp_comm_vtype_size(ESP_VT_F32) == 4 && esp_comm_vtype_size(0) == 0, "type sizes");
+          esp_comm_vtype_size(ESP_VT_F32) == 4 && esp_comm_vtype_size(ESP_VT_I32) == 4 && esp_comm_vtype_size(0) == 0, "type sizes");
 }
 
 int main(void)

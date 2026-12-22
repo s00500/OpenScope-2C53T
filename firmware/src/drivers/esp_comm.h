@@ -271,7 +271,7 @@ typedef enum {
     ESP_WAVE_BUSY,              /* no tear-free copy within the retry budget */
 } esp_wave_result_t;
 typedef esp_wave_result_t (*esp_wave_fn)(uint8_t channel_mask, esp_wave_snapshot_t *out);
-/* ─── M6: remote control surface (remote_protocol.md §10) ───
+/* ─── M6: remote control surface (remote_protocol.md §3.4) ───
  *
  * STATE payload: [0] u8 state_version (ESP_STATE_VERSION), then entries
  *   [u8 key][u8 len][value[len], little-endian]
@@ -282,6 +282,14 @@ typedef esp_wave_result_t (*esp_wave_fn)(uint8_t channel_mask, esp_wave_snapshot
  * The calibrated absolute volts (`trig.volts`, `chN.zero`) are also absent
  * while there is no calibration to say them with, as the LCD then falls back
  * to the code: a host shows the code, never a guessed volt.
+ *
+ * The key NUMBER is the contract, not the C name: a number is never reused
+ * for another meaning, and a key this firmware does not have stays out of
+ * key_table[] (esp_comm.c), so SET_PARAM on it answers UNKNOWN_KEY. Keys
+ * marked RESERVED below are allocated (another build reports them) but are
+ * not in this firmware's table. This fork (feat/remote-control) has the
+ * position, zero, trig.volts and generator keys that main's build reserves,
+ * and reserves main's `readout` (0x52): it has no measurement strip.
  *
  * SET_PARAM payload: [u8 key][value of exactly the key's type size]. The
  * reply to a write that took is the whole STATE read back AFTER it, so a host
@@ -299,6 +307,7 @@ typedef esp_wave_result_t (*esp_wave_fn)(uint8_t channel_mask, esp_wave_snapshot
 #define ESP_VT_U16              3       /* [2] */
 #define ESP_VT_U32              4       /* [4] */
 #define ESP_VT_F32              5       /* [4] IEEE-754; NaN/inf refused on write */
+#define ESP_VT_I32              6       /* [4] */
 
 /* Keys. RO = reported only (SET_PARAM answers READ_ONLY). */
 #define ESP_KEY_MODE            0x01    /* u8  RO device_mode_t (SET_MODE changes it) */
@@ -326,7 +335,9 @@ typedef esp_wave_result_t (*esp_wave_fn)(uint8_t channel_mask, esp_wave_snapshot
 #define ESP_KEY_TRIG_EDGE       0x1A    /* u8     trigger_edge_t 0 rising 1 falling */
 #define ESP_KEY_TRIG_SOURCE     0x1B    /* u8     trigger_source_t 0 CH1 1 CH2 */
 #define ESP_KEY_TRIG_LEVEL      0x1C    /* i16    -100..100 (written through fpga_apply_trigger_level) */
-#define ESP_KEY_TRIG_X          0x1D    /* i16    trigger column 8..312 */
+#define ESP_KEY_TRIG_X          0x1D    /* i32    trigger column at the current timebase; the range
+                                         *        is trig_pos_clamp()'s: 8..312 with stock's FPGA
+                                         *        design, far past the screen edges with ours */
 #define ESP_KEY_TRIG_CODE       0x1E    /* u8  RO reg 0x08 code in force */
 #define ESP_KEY_ACTIVE_CH       0x1F    /* u8     0 CH1 1 CH2: what UP/DOWN adjust on the device */
 
@@ -364,6 +375,12 @@ typedef esp_wave_result_t (*esp_wave_fn)(uint8_t channel_mask, esp_wave_snapshot
                                          *        channel's probe tip, from the code in force less
                                          *        that channel's zero (EXP-89): what the LCD's
                                          *        "Trig" popup shows; absent with no gain or zero */
+#define ESP_KEY_TRIG_STATE      0x51    /* u8  RO what the trigger is doing (fpga_trig_state_t):
+                                         *        0 auto 1 trig'd 2 wait 3 armed 4 done.
+                                         *        RUN/STOP is RUNNING's, not this key's */
+/* RESERVED 0x52 here: not in this firmware's table (main's build reports it). */
+#define ESP_KEY_READOUT         0x52    /* u8     measurement strip preset (scope_strip_preset_t):
+                                         *        0 basic 1 levels 2 timing */
 
 /* Actions (ACTION payload [u8 action][u8 arg]). */
 #define ESP_ACT_METER_RESET     0x01    /* clear min/max/avg; arg 0 */

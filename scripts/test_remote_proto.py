@@ -27,7 +27,7 @@ SRC = REPO / "firmware" / "src" / "drivers" / "esp_comm.c"
 HDR = REPO / "firmware" / "src" / "drivers" / "esp_comm.h"
 TEST_C = REPO / "firmware" / "tests" / "test_remote_proto.c"
 
-CFLAGS = ["-std=gnu11", "-Wall", "-Wextra", "-O1"]   # no -Werror: a mutant may leave an unused variable
+CFLAGS = ["-std=gnu11", "-Wall", "-Wextra", "-O1", "-DESP_COMM_TEST_KEYS=1"]   # no -Werror: a mutant may leave an unused variable
 
 
 class BuildFailed(Exception):
@@ -238,7 +238,7 @@ MUTATIONS: tuple[Mutation, ...] = (
         old="    for (i = 0; i < blen; i++)\n        uart_write(b[i]);\n",
         new="",
     ),
-    # ── M6 control surface (remote_protocol.md §10) ──
+    # ── M6 control surface (remote_protocol.md §3.4) ──
     Mutation(
         name="M6: SET_PARAM writes a read-only key",
         old="    if (!writable) {\n        esp_comm_send_nak(ESP_ERR_READ_ONLY);\n        return;\n    }",
@@ -318,6 +318,16 @@ MUTATIONS: tuple[Mutation, ...] = (
         name="M6: a read-only key flagged writable in the table",
         old="    { ESP_KEY_SAMPLE_RATE,    ESP_VT_U32, KEY_RO },",
         new="    { ESP_KEY_SAMPLE_RATE,    ESP_VT_U32, KEY_RW },",
+    ),
+    Mutation(
+        name="M6: trig.state (reported only) flagged writable",
+        old="    { ESP_KEY_TRIG_STATE,     ESP_VT_U8,  KEY_RO },",
+        new="    { ESP_KEY_TRIG_STATE,     ESP_VT_U8,  KEY_RW },",
+    ),
+    Mutation(
+        name="M6: a RESERVED key (readout) slips into this firmware's table",
+        old="    { ESP_KEY_TRIG_STATE,     ESP_VT_U8,  KEY_RO },\n",
+        new="    { ESP_KEY_TRIG_STATE,     ESP_VT_U8,  KEY_RO },\n    { ESP_KEY_READOUT,        ESP_VT_U8,  KEY_RW },\n",
     ),
     Mutation(
         name="router passes frame bytes to the shell",

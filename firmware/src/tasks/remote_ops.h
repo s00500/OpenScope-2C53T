@@ -1,5 +1,5 @@
 /*
- * OpenScope 2C53T - remote control surface (remote_protocol.md §10, M6)
+ * OpenScope 2C53T - remote control surface (remote_protocol.md §3.4.1 and §10, M6)
  *
  * The binary protocol's SET_MODE / SET_PARAM / ACTION land on the USB shell
  * task, but every piece of UI state has ONE writer: the input task. These

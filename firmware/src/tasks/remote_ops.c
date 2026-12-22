@@ -1,5 +1,5 @@
 /*
- * OpenScope 2C53T - remote control surface (remote_protocol.md §10, M6)
+ * OpenScope 2C53T - remote control surface (remote_protocol.md §3.4.1 and §10, M6)
  *
  * See remote_ops.h for the why. The mailbox:
  *
@@ -27,6 +27,7 @@
 #include "scope_cal.h"
 #include "../ui/scope_timebase.h"
 #include "../ui/move_mode.h"
+#include "../dsp/trig_pos.h"
 #include "signal_gen.h"
 #include "theme.h"
 #include "math_channel.h"
@@ -89,8 +90,15 @@ static esp_apply_result_t submit(uint8_t kind, uint8_t key, uint8_t arg, const e
     s_op.phase = OP_PENDING;
     taskEXIT_CRITICAL();
     if (!input_inject_button((button_id_t)BTN_REMOTE_OP)) {
-        s_op.phase = OP_IDLE;               /* never queued: nothing can run it */
-        return ESP_APPLY_BUSY;
+        /* Queue full. A wake-up left over from a cancelled op may have started
+         * this one all the same: then wait for it like any other (#148). */
+        taskENTER_CRITICAL();
+        const bool idle = (s_op.phase == OP_PENDING);
+        if (idle)
+            s_op.phase = OP_IDLE;
+        taskEXIT_CRITICAL();
+        if (idle)
+            return ESP_APPLY_BUSY;          /* nothing can run it now */
     }
 
     const uint32_t t0 = now_ms();
@@ -189,6 +197,10 @@ void remote_state(esp_state_writer_t *w)
     esp_state_put_int(w, ESP_KEY_TRIG_X,      scope_trig_x());
     esp_state_put_int(w, ESP_KEY_TRIG_CODE,   (int32_t)fpga_acq_trig_code_get());
     esp_state_put_int(w, ESP_KEY_ACTIVE_CH,   (int32_t)active_channel);
+    /* What the trigger status chip shows (F05). RUN/STOP stays RUNNING's:
+     * the chip says STOP from scope_state, this is the acquisition's view. */
+    esp_state_put_int(w, ESP_KEY_TRIG_STATE,  (int32_t)fpga_acq_trigger_state());
+    /* ESP_KEY_READOUT (0x52) is RESERVED here: no measurement strip. */
     /* The level in volts the LCD's "Trig" popup shows (EXP-89); absent while
      * the source's range has no gain or zero, as the popup then shows the code. */
     {
@@ -369,10 +381,15 @@ static esp_apply_result_t apply_param(uint8_t key, const esp_value_t *v)
 #endif
 
     /* -- scope: pure settings -------------------------------------- */
-    case ESP_KEY_RUNNING:
+    case ESP_KEY_RUNNING: {
         if (!is_bool(i)) return ESP_APPLY_BAD_ARG;
+        const bool was = ss->running;
         ss->running = (i != 0);
+        /* RUN into SINGLE is a fresh shot, not the old record (as OK). */
+        if (!was && ss->running && ss->trigger.mode == TRIG_SINGLE)
+            fpga_acq_single_rearm();
         return ESP_APPLY_OK;
+    }
     case ESP_KEY_GRATICULE:
         if (!is_bool(i)) return ESP_APPLY_BAD_ARG;
         ss->true_scale = (i != 0);
@@ -404,8 +421,10 @@ static esp_apply_result_t apply_param(uint8_t key, const esp_value_t *v)
         return ESP_APPLY_OK;
     }
     case ESP_KEY_TRIG_X:
-        if (!in_range(i, 8, 312)) return ESP_APPLY_BAD_ARG;
-        scope_trig_x_set((int32_t)i);
+        /* i32 since #153: 8..312 with stock's FPGA design, far past the
+         * screen edges with ours (trig_pos_clamp). */
+        if (i != trig_pos_clamp(i, fpga_acq_pos_supported())) return ESP_APPLY_BAD_ARG;
+        scope_trig_x_set(i);                /* with the timebase it belongs to */
         return ESP_APPLY_OK;
     case ESP_KEY_ACTIVE_CH:
         if (!is_bool(i)) return ESP_APPLY_BAD_ARG;

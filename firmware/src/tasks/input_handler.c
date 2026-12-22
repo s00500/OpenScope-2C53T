@@ -1350,6 +1350,10 @@ uint8_t input_handle_button(button_id_t button, QueueHandle_t dq)
                 scope_show_popup("MASK: RESUME");
             } else {
                 scope_toggle_running(ss);
+                /* RUN into SINGLE is a fresh shot, not the old record (main's
+                 * F32 fix; OK while armed stays STOP on this fork). */
+                if (ss->running && ss->trigger.mode == TRIG_SINGLE)
+                    fpga_acq_single_rearm();
                 scope_show_popup(ss->running ? "RUN" : "STOP");
             }
             send_cmd(dq, cmd);
