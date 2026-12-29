@@ -62,7 +62,8 @@ static void wait_fresh(void)
     const float fs = scope_timebase_sample_rate(ss_()->timebase_idx);
     /* Without a trigger AUTO asks the FPGA for whole records (EXP-104), and two
      * of them took 1.6 to 1.7 s on the bench: 1.5 s here gave up on every
-     * signal (2026-12-29). */
+     * signal (2026-12-29). fpga_acq_seek_hurry_set() shortens it; this is
+     * the limit, not the wait. */
     uint32_t ms = 4000u;
     if (fs > 0.0f)
         ms += (uint32_t)(2.0f * (float)FPGA_ADC_BUF_SIZE * 1000.0f / fs);
@@ -189,14 +190,27 @@ static void start_vert(as_phase_t p)
 
 static void freq_step(void)
 {
-    autoset_stats_t st;
-    float cps = 0.0f;
-    if (!measure(as.src, &st, &cps))
-        return;                         /* next tick */
+    /* Both channels: the first pass can see a flat record on a signal that
+     * aliases at its rate (10 kHz at 5 kS/s), and then src is only a guess.
+     * A swing is required, so noise is not counted. */
     const float fs = scope_timebase_sample_rate(freq_codes[as.fidx]);
-    const float cycles = cps * (float)AS_N;
-    if (cps > 0.0f && cycles >= 3.0f && fs > 0.0f) {
-        as.hz = cps * fs;
+    float hz[2] = { 0.0f, 0.0f };
+    for (uint8_t ch = 1u; ch <= 2u; ch++) {
+        autoset_stats_t st;
+        float cps = 0.0f;
+        if (!ch_on(ch))
+            continue;
+        if (!measure(ch, &st, &cps))
+            return;                     /* next tick */
+        const float vpp = (float)(st.hi - st.lo) *
+                          scope_cal_mv_per_count(ch, chs(ch)->vdiv_idx) / 1000.0f;
+        if (cps * (float)AS_N >= 3.0f && fs > 0.0f && vpp >= AUTOSET_SIGNAL_VPP)
+            hz[ch - 1u] = cps * fs;
+    }
+    if (hz[as.src - 1u] <= 0.0f && !as.has[as.src - 1u] && hz[2u - as.src] > 0.0f)
+        as.src = (uint8_t)(3u - as.src);
+    if (hz[as.src - 1u] > 0.0f) {
+        as.hz = hz[as.src - 1u];
     } else if (++as.fidx < as.nfreq) {
         set_timebase(freq_codes[as.fidx]);
         wait_fresh();
@@ -307,6 +321,7 @@ bool scope_autoset_start(QueueHandle_t dq)
 
 void scope_autoset_service(QueueHandle_t dq)
 {
+    fpga_acq_seek_hurry_set(as.phase != AS_OFF);
     if (as.phase == AS_OFF)
         return;
     bool away = (current_mode != MODE_OSCILLOSCOPE);
