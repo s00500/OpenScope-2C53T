@@ -921,7 +921,7 @@ test-avg-sample: $(BUILD_DIR)/test_avg_sample
 	./$<
 
 
-.PHONY: test-autoset all clean disasm size renode soak-test soak-quick flash flash-dfu bootloader flash-bootloader flash-all guest guest-warmtest guest-usart-silent emu test-meter-data test-meter-auto test-meter-voltage-wave test-fpga-meter-plan test-stock-meter-literals test-meter test-scope-measure test-scope-cal test-scope-timebase test-scope-freq test-redraw-gate test-band-holes test-trig-menu test-move-mode test-display-trace test-scope-vmap test-fft-live test-trig-edge test-acq-gate test-mask-pf test-siggen test-fuse test-config-persist guest-persist guest-caldump guest-coldtrace-slow guest-coldtrace-la guest-debugclk guest-configA-gap guest-configA-csdummy guest-configA-gapless guest-bringup guest-bringup-bb guest-bringup-bb-slow guest-coldtrace-hwspi guest-bringup-bb-faithful fpga-alt-header guest-coldtrace-meter test-bode test-shmem-layout test-font test-component test-lcd-shadow test-acq-force test-acq-seek guest-ownfpga-coldtrace ownfpga-header
+.PHONY: test-autoset all clean disasm size renode soak-test soak-quick flash flash-dfu bootloader flash-bootloader flash-all guest guest-warmtest guest-usart-silent emu test-meter-data test-meter-auto test-meter-voltage-wave test-fpga-meter-plan test-stock-meter-literals test-meter test-scope-measure test-scope-cal test-scope-timebase test-scope-freq test-redraw-gate test-band-holes test-trig-menu test-move-mode test-display-trace test-scope-vmap test-fft-live test-trig-edge test-acq-gate test-mask-pf test-siggen test-fuse test-config-persist guest-persist guest-caldump guest-coldtrace-slow guest-coldtrace-la guest-debugclk guest-configA-gap guest-configA-csdummy guest-configA-gapless guest-bringup guest-bringup-bb guest-bringup-bb-slow guest-coldtrace-hwspi guest-bringup-bb-faithful fpga-alt-header guest-coldtrace-meter test-bode test-shmem-layout test-font test-component test-lcd-shadow test-acq-force test-acq-seek guest-ownfpga-coldtrace ownfpga-header guest-coldtrace-calerase
 
 # Bode sweep maths (step frequency, gain/phase, -3 dB bandwidth) and
 # bode_init(), which since the 2026-11-11 RAM diet fills a caller-owned result
@@ -1327,6 +1327,13 @@ guest-coldtrace-usart: clean all
 guest-coldtrace: CFLAGS += -DGUEST_BUILD -DFPGA_WARM_HANDOFF_TEST=1 -DFPGA_USART_SILENT_SCOPE=1 -DFPGA_CONFIG_B=1 -DFPGA_CONFIG_B_ARM=1
 guest-coldtrace: LDSCRIPT = ld/at32f403a_guest.ld
 guest-coldtrace: clean all
+
+# [BENCH] guest-coldtrace-calerase -- guest-coldtrace plus `cal erase`, which blanks
+# the factory-cal page for EXP-105. NEVER release it. Refuses without a matching
+# W25Q backup (`cal backup` first).
+guest-coldtrace-calerase: CFLAGS += -DGUEST_BUILD -DFPGA_WARM_HANDOFF_TEST=1 -DFPGA_USART_SILENT_SCOPE=1 -DFPGA_CONFIG_B=1 -DFPGA_CONFIG_B_ARM=1 -DCAL_ERASE_TEST=1
+guest-coldtrace-calerase: LDSCRIPT = ld/at32f403a_guest.ld
+guest-coldtrace-calerase: clean all
 
 # [LIVE] guest-ownfpga-coldtrace -- guest-coldtrace with our own FPGA design
 # (../fpga/) in place of stock's bitstream. EXPERIMENTAL, tested on one unit.

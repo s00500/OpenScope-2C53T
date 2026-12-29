@@ -91,14 +91,23 @@ static void draw_menu_item(int i, int scroll_offset, int selected_idx,
  * Math / Persistence sub-menu (depth 3)
  * ═══════════════════════════════════════════════════════════════════ */
 
+/* A page's title. One too long for the large font gets the medium one, in the
+ * middle of the same row (a translation can be longer, #160). */
+static void draw_page_title(const char *title, const theme_t *th)
+{
+    const bool fits = font_string_width(title, &font_large) <= LCD_WIDTH - 8;
+    const font_t *f = fits ? &font_large : &font_medium;
+    font_draw_string_center(LCD_WIDTH / 2, (uint16_t)(20 + (font_large.height - f->height) / 2), title,
+                            th->text_primary, th->background, f);
+}
+
 static void draw_settings_math(void)
 {
     const theme_t *th = theme_get();
 
     lcd_fill_rect(0, 16, LCD_WIDTH, LCD_HEIGHT - 32, th->background);
 
-    font_draw_string_center(LCD_WIDTH / 2, 20, "Math / Persist",
-                            th->text_primary, th->background, &font_large);
+    draw_page_title("Math / Persist", th);
 
     for (int i = 0; i < MATH_SUB_ITEMS; i++) {
         const char *val = NULL;
@@ -124,8 +133,7 @@ static void draw_settings_top(void)
 
     lcd_fill_rect(0, 16, LCD_WIDTH, LCD_HEIGHT - 32, th->background);
 
-    font_draw_string_center(LCD_WIDTH / 2, 20, "Settings",
-                            th->text_primary, th->background, &font_large);
+    draw_page_title("Settings", th);
 
     /* Compute scroll offset so selected item is always visible */
     int scroll = 0;
@@ -161,8 +169,7 @@ static void draw_settings_osc(void)
 
     lcd_fill_rect(0, 16, LCD_WIDTH, LCD_HEIGHT - 32, th->background);
 
-    font_draw_string_center(LCD_WIDTH / 2, 20, "Oscilloscope",
-                            th->text_primary, th->background, &font_large);
+    draw_page_title("Oscilloscope", th);
 
     /* Scroll like the top menu: MENU_VISIBLE is 7 rows, so before
      * 2026-11-26 the eighth item (Trigger Edge) was never drawn. */
@@ -211,8 +218,7 @@ static void draw_settings_about(void)
 
     lcd_fill_rect(0, 16, LCD_WIDTH, LCD_HEIGHT - 32, th->background);
 
-    font_draw_string_center(LCD_WIDTH / 2, 20, "About",
-                            th->text_primary, th->background, &font_large);
+    draw_page_title("About", th);
 
     uint16_t y = 55;
     uint16_t fg = th->text_secondary;
