@@ -60,7 +60,10 @@ static float target_div(void)
 static void wait_fresh(void)
 {
     const float fs = scope_timebase_sample_rate(ss_()->timebase_idx);
-    uint32_t ms = 1500u;
+    /* Without a trigger AUTO asks the FPGA for whole records (EXP-104), and two
+     * of them took 1.6 to 1.7 s on the bench: 1.5 s here gave up on every
+     * signal (2026-12-29). */
+    uint32_t ms = 4000u;
     if (fs > 0.0f)
         ms += (uint32_t)(2.0f * (float)FPGA_ADC_BUF_SIZE * 1000.0f / fs);
     const uint32_t g = fpga_acq_frame_generation();
